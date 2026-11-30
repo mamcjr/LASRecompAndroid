@@ -2,6 +2,8 @@
 
 **English** | [Português](README.pt-BR.md)
 
+[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
+
 An Android port of **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by peiikai: a static recompilation of
 *The Legend of Zelda: Link's Awakening* (Nintendo Switch, 2019). As in the original project, this is **not
 emulation**: the Switch code becomes native ARM64 code, and the game's graphics (NVN) are translated to Vulkan.
