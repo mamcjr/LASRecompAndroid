@@ -61,7 +61,7 @@ android {
         jniLibs {
             useLegacyPackaging = true  // adrenotools loads its hooks from nativeLibraryDir
             pickFirsts += listOf("**/libSDL3.so", "**/libshaderc_shared.so", "**/libavcodec.so", "**/libavformat.so",
-                                 "**/libavutil.so", "**/libswscale.so")
+                                 "**/libavutil.so", "**/libswscale.so", "**/libswresample.so")
         }
     }
 
@@ -99,7 +99,8 @@ val prepareLasRecomp by tasks.registering {
     val smaa = repo.resolve("third_party/smaa/SMAA.hlsl")
     val font = repo.resolve("third_party/fonts/Baloo2/Baloo2-SemiBold.ttf")
     val icon = repo.resolve("docs/icon/android-hero.png")
-    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so")
+    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so",
+                      "libswresample.so") // some FFmpeg builds require it transitively from libavcodec
     val background = repo.resolve("docs/artwork/android-island.png")
     inputs.files(smaa, font, icon, background, project.file("build.gradle.kts"))
     inputs.files(libs.map { deps.resolve("lib/$it") }.filter { it.exists() })
