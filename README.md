@@ -8,6 +8,8 @@ emulation**: the Switch code becomes native ARM64 code, and the game's graphics 
 For the PC versions (Windows, macOS, Linux), features and the randomizer, see the
 [original repository](https://github.com/peiikai/LASRecomp).
 
+Android also offers experimental **LSFG 2x** alongside the existing reprojection, using your imported compatible `Lossless.dll` to interpolate the whole game picture, including HUD. See [setup and limitations](docs/ANDROID-LSFG.md). Builds include the GPL-3.0-or-later LSFG module by default; see [NOTICE.md](NOTICE.md), or build with `-PlasLsfg=false` to exclude it. The DLL is never bundled.
+
 > [!IMPORTANT]
 > Like the original, this port was made almost entirely with AI: the porting work was written by Claude (Opus 5.5,
 > by Anthropic, through Claude Code), with subsequent development assisted by **GPT Astra** and **GPT Sol 6.1**
@@ -195,8 +197,6 @@ Validation: on the POCO F7 Ultra (Adreno 830, Turnip), Automatic keeps both fast
 ## New in 0.4.0
 
 Frame generation (30 → 60 and 60 → 120), game mods, menus in Portuguese and a new upscaler.
-
-Android also offers experimental **LSFG 2x** alongside the existing reprojection, using your imported compatible `Lossless.dll` to interpolate the whole game picture, including HUD. See [setup and limitations](docs/ANDROID-LSFG.md). Builds include the GPL-3.0-or-later LSFG module by default; see [NOTICE.md](NOTICE.md), or build with `-PlasLsfg=false` to exclude it. The DLL is never bundled.
 
 - **Frame generation** (Video > Frame generation, off by default): in-between frames made from the picture, the scene's depth and the camera's movement, adapted from [LASRecomp-Android-Plus](https://github.com/Nycolazs/LASRecomp-Android-Plus). The game's 30 fps become 60 and, with the 120 Hz option, its 60 become 120 (the game keeps its own 60 Hz clock). The HUD stays put and Link doesn't shake; when the GPU can't keep up it pauses by itself and tries again later. On the POCO F7 Ultra with Turnip, at 60 → 120 in the village, it cost ~0.4 ms of GPU per real frame and stayed on the whole time. With Qualcomm's stock driver, use 30 fps.
 - **120 Hz option** (under frame generation, off by default): on, it asks for the display's fastest mode and the game's 60 fps become 120; off, it asks for 60 Hz. Where the phone's own settings fix the display at 120 Hz, the in-between frames follow the display.
