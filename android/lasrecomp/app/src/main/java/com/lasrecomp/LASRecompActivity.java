@@ -97,10 +97,13 @@ public class LASRecompActivity extends SDLActivity {
     private static native void nativeModImportDone(String message);
     private static native void nativeLogFolderPicked(String name);
     private static native void nativeFontsPicked(String[] paths);
+    private static native String nativeInstallLsfgDll(String temporary, String destination);
+    private static native void nativeLsfgImported(int result, String detail);
 
     private static final int REQ_GAME = 0x4c41, REQ_DRIVER = 0x4c42;
     private static final int REQ_SAVE_FOLDER = 0x4c43, REQ_SAVE_ZIP = 0x4c44, REQ_SAVE_EXPORT = 0x4c45, REQ_MOD = 0x4c46;
     private static final int REQ_LOG = 0x4c47, REQ_DRIVER_RECOVER = 0x4c48, REQ_FONTS = 0x4c49;
+    private static final int REQ_LSFG = 0x4c4a;
     private File saveTarget;
     private boolean exportPrevious;
     private static LASRecompActivity self;
@@ -607,6 +610,12 @@ public class LASRecompActivity extends SDLActivity {
 
     @Override
     protected void onActivityResult(int req, int result, Intent data) {
+        if (req == REQ_LSFG) {
+            Uri uri = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+            if (uri == null) nativeLsfgImported(1, "");
+            else new Thread(() -> importLsfgDll(uri), "lsfg-import").start();
+            return;
+        }
         if (req == REQ_SAVE_FOLDER || req == REQ_SAVE_ZIP || req == REQ_SAVE_EXPORT) {
             Uri uri = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             File target = saveTarget;
@@ -666,6 +675,52 @@ public class LASRecompActivity extends SDLActivity {
             return;
         }
         super.onActivityResult(req, result, data);
+    }
+
+    public static void pickLsfgDll() {
+        self.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                self.startActivityForResult(intent, REQ_LSFG);
+            } catch (Exception e) {
+                nativeLsfgImported(2, e.toString());
+            }
+        });
+    }
+
+    private synchronized void importLsfgDll(Uri uri) {
+        File temporary = null;
+        try {
+            File directory = getExternalFilesDir(null);
+            if (directory == null) throw new IOException("App storage is unavailable");
+            temporary = File.createTempFile("Lossless-", ".tmp", directory);
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("Cannot open the selected file");
+                try (OutputStream out = new FileOutputStream(temporary)) {
+                    int first = in.read(), second = in.read();
+                    if (first != 'M' || second != 'Z') throw new IOException("Select a Windows Lossless.dll file");
+                    out.write(first); out.write(second);
+                    long copied = 2, maximum = 64L * 1024 * 1024;
+                    byte[] buffer = new byte[65536];
+                    int count;
+                    while ((count = in.read(buffer)) != -1) {
+                        copied += count;
+                        if (copied > maximum) throw new IOException("Lossless.dll must be at most 64 MiB");
+                        out.write(buffer, 0, count);
+                    }
+                }
+            }
+            String error = nativeInstallLsfgDll(temporary.getAbsolutePath(), new File(directory, "Lossless.dll").getAbsolutePath());
+            if (error != null) throw new IOException(error);
+            nativeLsfgImported(0, "");
+        } catch (Exception e) {
+            Log.w(TAG, "LSFG import", e);
+            nativeLsfgImported(2, e.getMessage() != null ? e.getMessage() : e.toString());
+        } finally {
+            if (temporary != null) temporary.delete();
+        }
     }
 
     // A document in the picked tree: id, name, folder or not, size

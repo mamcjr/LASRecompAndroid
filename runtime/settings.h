@@ -14,6 +14,7 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
 enum { AA_OFF = 0, AA_SMAA = 1 };
+enum { FRAME_GEN_REPROJECTION = 0, FRAME_GEN_LSFG = 1 };
 enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3 };
 enum { CHAOS_LETTERS_OFF = 0, CHAOS_LETTERS_EXPLORED = 1, CHAOS_LETTERS_MAP = 2 /* explored, all with the Map */ };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
@@ -37,7 +38,8 @@ typedef struct {
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
-    bool frame_gen;       // 60 on the screen from the game's 30: an in-between frame by reprojection (vulkan/framegen.c)
+    bool frame_gen;       // enable the selected Android interpolation backend
+    int frame_gen_backend; // FRAME_GEN_*; old configurations keep reprojection
     bool frame_gen_flow;  // ... characters' own movement too, by block matching (experimental; framegen.c build_flow)
     bool frame_gen_120;   // ... with the display at 120 Hz: the game's 60 become 120 (off: 60 Hz, its 30 become 60)
     bool native_code;     // the game's own code on the CPU, no build of it (runtime/native.c); off by default

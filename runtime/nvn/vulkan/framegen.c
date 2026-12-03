@@ -333,7 +333,8 @@ static int fg_setting(void) {
     return env >= 0 ? env : g_settings.frame_gen;
 }
 
-bool fg_enabled(void) { return fg_setting() != 0; }
+bool fg_any_enabled(void) { return fg_setting() != 0; }
+bool fg_enabled(void) { return fg_any_enabled() && g_settings.frame_gen_backend != FRAME_GEN_LSFG; }
 
 static bool make_image(TexBackend *t, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
     if (t->image && t->width == w && t->height == h && t->format == f) return true;
@@ -354,6 +355,7 @@ static bool make_image(TexBackend *t, VkFormat f, uint32_t w, uint32_t h, VkImag
 // not the shadow map's, a square one, nor the HUD's)
 static struct { NvnTexture *t; int n; float sx, sy; } g_dc[8];
 void fg_note_draw(NvnTexture *depth, uint32_t pass_w, uint32_t pass_h) {
+    if (!fg_enabled()) return;
     if (!depth || depth->width == depth->height) return;
     int i = 0;
     while (i < 8 && g_dc[i].t && g_dc[i].t != depth) i++;
@@ -466,25 +468,28 @@ static int frames_between(int interval) {
     return span < 2 ? 0 : span > 4 ? 3 : span - 1;
 }
 
+// Shared by reprojection and LSFG; changing backend does not change the game's clock.
+void fg_update_refresh(void) {
+    static float asked = -1;
+    static int env = -2;
+    if (env == -2) env = getenv("LARECOMP_FG_HZ") ? atoi(getenv("LARECOMP_FG_HZ")) : -1;
+    float want = !fg_any_enabled() ? 0 : env > 0 ? (float)env : g_settings.frame_gen_120 ? 120.0f : 60.0f;
+    if (want == 0 && asked < 0) return; // leave an untouched system display alone on startup
+    if (want != asked) {
+        extern void vk_surface_frame_rate(float hz);
+        asked = want;
+        prefer_refresh(want > 61 ? 1000.0f : want);
+        vk_surface_frame_rate(want);
+    }
+}
+
 // device.c: whether this frame gets in-between ones (asked before the real frame is presented); fg_frames: how many
 bool fg_frame_wanted(uint64_t frame, TexBackend *fin) {
     extern int g_present_interval;  // runtime/nvn/objects.c: the game's swap interval (2: its 30 fps mode)
     extern bool menu_is_open(void);
     extern bool widescreen_camera(uint64_t frame, float vp[16]);
     if (!fg_enabled()) return false;
-    {   // the display's rate: Video > 120 Hz (settings frame_gen_120) - off, 60 (the game's 30 become 60); on, the
-        // display's fastest (its 60 become 120, its 30 too: three in-between frames). LARECOMP_FG_HZ=<hz> over it
-        static float asked = -1;
-        static int env = -2;
-        if (env == -2) env = getenv("LARECOMP_FG_HZ") ? atoi(getenv("LARECOMP_FG_HZ")) : -1;
-        float want = env > 0 ? (float)env : g_settings.frame_gen_120 ? 120.0f : 60.0f;
-        if (want != asked) {
-            extern void vk_surface_frame_rate(float hz);
-            asked = want;
-            prefer_refresh(want > 61 ? 1000.0f : want);  // (above 60: the fastest mode)
-            vk_surface_frame_rate(want);
-        }
-    }
+    fg_update_refresh();
     int nb = frames_between(g_present_interval);
     pick_depth();
     float vp[16];
@@ -866,10 +871,22 @@ static void link_on_screen(float flags, float uvo[2], float *radius, float *dept
 
 // In-between frames drawn so far (render thread): ui/perf_overlay.mm's FPS with frame generation
 static uint64_t g_generated;
-uint64_t fg_generated_frames(void) { return g_generated; }
+uint64_t fg_generated_frames(void) {
+    extern uint64_t lsfg_presented_frames(void);
+    return g_generated + lsfg_presented_frames();
+}
 
 // device.c, after the real frame's in-between ones: their inputs are spent
 void fg_frame_done(void) { g_scene_ok = false, g_depth = NULL, g_prep_ok = false; }
+
+void fg_reset_history(void) {
+    g_scene_ok = g_comp_ok = g_prep_ok = false;
+    g_have_vp = g_have_prev = g_q_prev = g_flow_ok = false;
+    g_depth = NULL;
+    g_fg_n = 0;
+    g_paused = false;
+    memset(g_dc, 0, sizeof g_dc);
+}
 
 // device.c, inside an in-between frame's rendering into the swapchain image: draws it. fin: the presented picture;
 // rect: where it lies in the window (pixels), crop: the part of it shown; flip_present: lower-left origin; step: how far

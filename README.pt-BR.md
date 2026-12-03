@@ -2,6 +2,8 @@
 
 [English](README.md) | **Português**
 
+O Android também oferece **LSFG 2x experimental**, além da reprojeção existente, usando a `Lossless.dll` compatível do próprio usuário para interpolar a imagem inteira, incluindo o HUD. Veja [configuração e limitações](docs/ANDROID-LSFG.md). O módulo LSFG é GPL-3.0-or-later e vem ligado no build padrão; veja [NOTICE.md](NOTICE.md). `-PlasLsfg=false` o exclui. A DLL nunca é distribuída com o APK.
+
 Um port para Android do **[LAS Recomp](https://github.com/peiikai/LASRecomp)**, de peiikai: uma recompilação
 estática de *The Legend of Zelda: Link's Awakening* (Nintendo Switch, 2019). Como no projeto original, isto **não é
 emulação**: o código do Switch vira código ARM64 nativo, e os gráficos do jogo (NVN) são traduzidos para Vulkan.

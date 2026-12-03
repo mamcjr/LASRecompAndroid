@@ -38,6 +38,8 @@ extern "C" void cheats_draw(float scale);  // cheats.mm
 extern "C" void difficulty_draw(float scale);  // difficulty.mm
 #ifdef __ANDROID__
 void mods_tab_draw(float scale);  // mods_tab.mm
+bool lsfg_built(void);
+void lsfg_status_text(char *out, size_t size);
 #endif
 void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
@@ -611,20 +613,39 @@ static void tab_display(void) {
                "integers. Try it if lighting, grass or text are missing or wrong on your GPU. Applies to shaders "
                "translated from now on: restart the app for all of them.");
     opt_toggle("Frame generation", &g_settings.frame_gen, false,
-               "In-between frames made from the picture, the scene's depth and the camera's movement, shown between the "
-               "game's own: its 30 fps become 60, or with 120 Hz on, its 60 become 120. Characters' own movement stays "
-               "at the game's rate unless Objects' own movement is on. Pauses by itself when the game can't hold its "
-               "frame rate. Takes effect at the next start of the app.");
+               "Shows generated frames between the game's own frames using the selected method. "
+               "LSFG 2x needs your own compatible Lossless.dll and interpolates the whole picture, including the game HUD. "
+               "Changes apply while the game is running.");
+    static const char *fg_methods[] = {"Reprojection (existing)", "LSFG 2x (Lossless.dll)"};
+    opt_choice("Frame generation method", &g_settings.frame_gen_backend, fg_methods, 2, FRAME_GEN_REPROJECTION,
+               "Reprojection uses scene depth and camera movement. LSFG uses shaders from your imported Lossless.dll "
+               "to generate one frame between real frames. It needs spare GPU time and can add latency.");
     if (!g_settings.frame_gen) opt_disable_next();
     opt_toggle("120 Hz", &g_settings.frame_gen_120, false,
-               "Asks for the display's fastest mode (on a 120 Hz screen): the game's 60 fps become 120, and its 30 "
-               "become 120 too, with three in-between frames - heavier on the GPU. Off: the display at 60 Hz, the "
-               "game's 30 become 60. Where the phone's own setting keeps the display faster (Settings > Display > "
-               "Refresh rate), the in-between frames follow it.");
-    if (!g_settings.frame_gen) opt_disable_next();
-    opt_toggle("Objects' own movement", &g_settings.frame_gen_flow, false,
+               "Asks for the display's fastest mode. LSFG 2x turns 60 fps into 120, or 30 into 60. "
+               "Reprojection can also turn 30 into 120. Off: prefer a 60 Hz display mode.");
+    if (g_settings.frame_gen_backend == FRAME_GEN_REPROJECTION) {
+        if (!g_settings.frame_gen) opt_disable_next();
+        opt_toggle("Objects' own movement", &g_settings.frame_gen_flow, false,
                "Experimental: the in-between frames also move characters and objects that moved on their own, found by "
                "comparing each frame with the one before. Costs some GPU time; off, they stay at the game's frame rate.");
+    } else {
+        char state[700];
+        lsfg_status_text(state, sizeof state);
+        const char *description = !lsfg_built() ? "LSFG is not included in this build" :
+                                  !g_settings.frame_gen ? "Frame generation is off" : state;
+        opt_action("LSFG status", !lsfg_built() ? "Unavailable" : !g_settings.frame_gen ? "Off" :
+                   !strncmp(state, "Generating", 10) ? "Generating" : !strncmp(state, "Unavailable", 11) ? "Unavailable" : "Waiting",
+                   description);
+        if (lsfg_built()) {
+            void launcher_pick_lsfg_dll(void);
+            std::string launcher_lsfg_import_msg(void);
+            std::string message = launcher_lsfg_import_msg();
+            std::string help = "Select your Lossless.dll. A validated copy is kept in the app's own files.";
+            if (!message.empty()) help += "\n\n" + message;
+            if (opt_button("Import Lossless.dll", help.c_str())) launcher_pick_lsfg_dll();
+        }
+    }
 #endif
 
     opt_section("Game");
