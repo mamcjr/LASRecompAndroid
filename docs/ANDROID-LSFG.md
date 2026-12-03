@@ -13,7 +13,7 @@ LSFG is fixed at 2x: 30 to 60 or 60 to 120, subject to actual display refresh. T
 
 Settings retain `frame_gen`, `frame_gen_flow`, `frame_gen_120`, plus `frame_gen_backend = reprojection|lsfg`. Old/unknown backend values choose reprojection. Both backends are exclusive. `LARECOMP_FRAMEGEN=0|1` overrides the enable switch; `LARECOMP_LSFG_DLL` explicitly selects a DLL. Otherwise the app data directory is preferred, followed by LSFG/, Download/, Documents/Emulation/bios/, Switch2/ and the shared storage root.
 
-Build: LSFG is included by default. `-PlasLsfg=false` / `-DLAS_LSFG=OFF` excludes the GPL core and leaves reprojection available. See ../NOTICE.md and runtime/nvn/vulkan/lsfg/LICENSE.md.
+Build: LSFG is included by default. `-PlasLsfg=false` / `-DLAS_LSFG=OFF` excludes the GPL core and leaves reprojection available. See [NOTICE.md](../NOTICE.md) and the [LSFG license](../runtime/nvn/vulkan/lsfg/LICENSE.md). The application ID remains `com.lasrecomp.android`; the feature does not rename the app or move its existing data directory.
 
 Host checks:
 
@@ -23,6 +23,9 @@ python3 tools/test_lsfg_history.py
 python3 tools/test_lsfg_budget.py
 python3 tools/test_framegen_backends.py
 CC=clang python3 tools/test_lsfg_settings.py
+python3 tools/test_apk_libraries.py path/to/app.apk "$ANDROID_NDK"
 ```
 
 The settings check needs the Android dependency headers in android/deps/out/include and a recent Clang (the runtime CPU helpers use Clang builtins). DLL tests use synthetic PE resources and never execute shaders. Device tests must cover walking, combat, menus, cutscenes, enable/backend changes, 60/120 Hz, background/resume, game restart and sustained load. Host tests and builds alone do not establish visual quality or driver stability.
+
+Device validation: the tester reported correct picture quality and smoother motion with LSFG on an Odin3 (Android 15, Adreno 830). Installation, startup with the copied game data and Turnip driver, and importing the existing saves were also checked on that device. This is qualitative feedback from one device; no measured frame-time or latency improvement is claimed.
