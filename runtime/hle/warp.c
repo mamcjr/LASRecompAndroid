@@ -789,6 +789,26 @@ HLE_FUNC("_ZNKSt3__120__vector_base_commonILb1EE20__throw_out_of_rangeEv", rt_ve
     FATAL("vector::at out of range (see [oor] lines)\n");
 }
 
+// Any C++ exception the game throws ends the game here: recompiled code can't unwind to a catch, so a throw always
+// ended in std::terminate - "no function at 0 (lr=... get_terminate+20)", which says nothing about what was thrown or
+// where (issue #21, a scene change on a Mali-G925; upstream #41 #60 #155 were an empty event handler, which
+// EMPTY_HANDLER_SITE skips now). Name the exception (its type_info, x1) and the game code that threw it (main+offset),
+// then stop as before. (upstream d340e69.) Native game code: not bound (dispatch.c), its own unwinder runs there.
+#ifdef __ANDROID__
+HLE_FUNC("__cxa_throw", rt_cxa_throw) {
+    uint64_t ti = c->x[1], nm = ti >= GUEST_LO && ti < GUEST_HI ? LD64(ti + 8) : 0;  // (type_info: vtable, name)
+    nm &= ~(1ull << 63);  // (libc++ marks non-unique type names in bit 63)
+    const char *type = nm >= GUEST_LO && nm < GUEST_HI ? (const char *)(uintptr_t)nm : "?";
+    LOG("[throw] uncaught C++ exception %.80s thrown at %llx (main+%llx)\n", type, (unsigned long long)c->x[30],
+        (unsigned long long)(c->x[30] - MAIN_BASE));
+    uint64_t fp = c->x[29];
+    for (int i = 0; i < 12 && fp >= GUEST_LO && fp < GUEST_HI; i++, fp = LD64(fp))
+        LOG("[throw]   frame %d ret %llx (main+%llx)\n", i, (unsigned long long)LD64(fp + 8),
+            (unsigned long long)(LD64(fp + 8) - MAIN_BASE));
+    FATAL("uncaught C++ exception %.80s thrown at %llx (see [throw] lines)\n", type, (unsigned long long)c->x[30]);
+}
+#endif
+
 void rt_log_resname(uint64_t p) {
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_LOG_RESNAME") != NULL;

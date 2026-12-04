@@ -41,6 +41,9 @@ __attribute__((section(".hle$z"), used)) static const HleImpl __stop_hle_impls[1
 HostFn hle_lookup_impl(const char *name) {
     const char *skip = getenv("LARECOMP_HLE_SKIP");  // debugging: disable HLE for names containing this
     if (skip && strstr(name, skip)) return NULL;
+#ifdef __ANDROID__
+    if (native_on() && !strcmp(name, "__cxa_throw")) return NULL;  // (the game's own unwinder: hle/warp.c rt_cxa_throw)
+#endif
     const HleImpl *start = __start_hle_impls, *stop = __stop_hle_impls;
     __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
     for (const HleImpl *p = start; p < stop; p++)
