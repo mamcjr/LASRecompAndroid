@@ -8,6 +8,7 @@ plugins {
 val repo: File = rootDir.resolve("../..").canonicalFile
 val deps: File = repo.resolve("android/deps/out")  // android/deps/build_deps.sh
 val gen = layout.buildDirectory.dir("generated/lasrecomp")
+val lsfgEnabled = providers.gradleProperty("lasLsfg").getOrElse("true") != "false"
 // The release key: outside the repository, in ~/.lasrecomp/keystore.properties (storeFile, storePassword, keyAlias,
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".lasrecomp/keystore.properties")
@@ -30,6 +31,7 @@ android {
             cmake {
                 arguments += "-DLAS_GEN_DIR=${gen.get().asFile.resolve("inc").absolutePath.replace('\\', '/')}"
                 arguments += "-DLAS_APP_VERSION=$versionName"  // (the start screen shows it: launcher.mm)
+                arguments += "-DLAS_LSFG=${if (lsfgEnabled) "ON" else "OFF"}"
             }
         }
     }
@@ -59,7 +61,7 @@ android {
         jniLibs {
             useLegacyPackaging = true  // adrenotools loads its hooks from nativeLibraryDir
             pickFirsts += listOf("**/libSDL3.so", "**/libshaderc_shared.so", "**/libavcodec.so", "**/libavformat.so",
-                                 "**/libavutil.so", "**/libswscale.so")
+                                 "**/libavutil.so", "**/libswscale.so", "**/libswresample.so")
         }
     }
 
@@ -97,7 +99,8 @@ val prepareLasRecomp by tasks.registering {
     val smaa = repo.resolve("third_party/smaa/SMAA.hlsl")
     val font = repo.resolve("third_party/fonts/Baloo2/Baloo2-SemiBold.ttf")
     val icon = repo.resolve("docs/icon/android-hero.png")
-    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so")
+    val libs = listOf("libSDL3.so", "libshaderc_shared.so", "libavcodec.so", "libavformat.so", "libavutil.so", "libswscale.so",
+                      "libswresample.so") // some FFmpeg builds require it transitively from libavcodec
     val background = repo.resolve("docs/artwork/android-island.png")
     inputs.files(smaa, font, icon, background, project.file("build.gradle.kts"))
     inputs.files(libs.map { deps.resolve("lib/$it") }.filter { it.exists() })
@@ -107,10 +110,20 @@ val prepareLasRecomp by tasks.registering {
                         "runtime/cpu.h", "runtime/simd.h", "runtime/simd_fp.h", "runtime/gamelib.h",
                         "runtime/hle/hle_symbols.txt").map { repo.resolve(it) })
     inputs.files(gameTables)
+    inputs.property("lasLsfg", lsfgEnabled)
+    if (lsfgEnabled) inputs.files(repo.resolve("NOTICE.md"), repo.resolve("runtime/nvn/vulkan/lsfg/COPYING"),
+                                  repo.resolve("runtime/nvn/vulkan/lsfg/LICENSE.md"))
     if (repo.resolve("tools/hot_functions.txt").exists()) inputs.file(repo.resolve("tools/hot_functions.txt"))
     outputs.dir(gen)
     doLast {
         val out = gen.get().asFile
+        val licenses = out.resolve("assets/licenses/lsfg")
+        if (lsfgEnabled) {
+            licenses.mkdirs()
+            repo.resolve("NOTICE.md").copyTo(licenses.resolve("NOTICE.md"), overwrite = true)
+            repo.resolve("runtime/nvn/vulkan/lsfg/COPYING").copyTo(licenses.resolve("COPYING"), overwrite = true)
+            repo.resolve("runtime/nvn/vulkan/lsfg/LICENSE.md").copyTo(licenses.resolve("LICENSE.md"), overwrite = true)
+        } else licenses.deleteRecursively()
         // CR dropped, non-ASCII bytes as '?', backslashes and quotes escaped, every line a "...\n" literal
         val bytes = smaa.readBytes().filter { it != '\r'.code.toByte() }.map { if (it < 0) '?'.code.toByte() else it }
         val lines = String(bytes.toByteArray(), Charsets.US_ASCII).split('\n').let { if (it.last().isEmpty()) it.dropLast(1) else it }

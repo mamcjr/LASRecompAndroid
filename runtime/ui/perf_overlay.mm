@@ -15,7 +15,7 @@ extern "C" {
 #include "../settings.h"
 uint64_t vk_cum_wait_ns(void);  // vulkan/exec.c
 const char *vk_gpu_desc(void);  // vulkan/device.c
-bool fg_enabled(void);  // vulkan/framegen.c: frame generation on
+bool fg_any_enabled(void);  // either Android interpolation backend
 uint64_t fg_generated_frames(void);  // its in-between frames so far
 }
 
@@ -82,7 +82,7 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         plat_device_stats(&ds);
     }
 
-    bool fg = fg_enabled();
+    bool fg = fg_any_enabled();
     place(display, scale);
     ImGui::SetNextWindowBgAlpha(0.55f);
     if (g_settings.overlay_style == 1) {  // compact: one line - FPS, FPS with frame generation, the app's RAM, battery

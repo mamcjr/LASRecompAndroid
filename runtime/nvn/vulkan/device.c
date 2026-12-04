@@ -16,6 +16,9 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#ifdef __ANDROID__
+#include "lsfg_present.h"
+#endif
 #include "timing_trace.h"
 #include "device_compat.h"
 #include "../output_scale.h"
@@ -560,6 +563,7 @@ static void create_device(void) {
             h11.storageBuffer16BitAccess = q_b16.storageBuffer16BitAccess;
             h12.timelineSemaphore = q_tl.timelineSemaphore;
             h12.shaderInt8 = q_i8.shaderInt8;
+            h12.shaderFloat16 = q_i8.shaderFloat16;
             h12.storageBuffer8BitAccess = q_b8.storageBuffer8BitAccess;
             h12.uniformAndStorageBuffer8BitAccess = q_b8.uniformAndStorageBuffer8BitAccess;
             h12.scalarBlockLayout = q_sbl.scalarBlockLayout;
@@ -744,6 +748,14 @@ static void create_device(void) {
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pex = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, .pipelineExecutableInfo = VK_TRUE};
     if (g_vk.exec_stats) { pex.pNext = f.pNext; f.pNext = &pex; }
+#ifdef LAS_LSFG
+    f12.shaderFloat16 = e_i8.shaderFloat16 = h12.shaderFloat16;
+    g_vk.shader_float16 = h12.shaderFloat16;
+    b->shaderStorageImageExtendedFormats = h->shaderStorageImageExtendedFormats;
+    b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
+    // Use LSFG's blank-image fallback on every driver; robustness2 is optional.
+    g_vk.null_desc = false;
+#endif
 #endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
@@ -830,6 +842,10 @@ void vk_pipeline_cache_save(void) {
 
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
+#ifdef __ANDROID__
+static uint64_t swapchain_generation;
+static bool swapchain_fg;
+#endif
 static VkPresentModeKHR present_mode(void) {
     // MAILBOX by default: the game paces itself (vi.c's emulated 60 Hz vsync), and with FIFO every submission
     // queued behind the one waiting for a window image, so the game's fence waits followed the presentation engine:
@@ -839,8 +855,8 @@ static VkPresentModeKHR present_mode(void) {
 #ifdef __ANDROID__
     // Frame generation (framegen.c): FIFO, which shows the in-between frame, presented right after the real one, a
     // refresh later (mailbox would replace it before it is ever shown)
-    extern bool fg_enabled(void);
-    if (!e && fg_enabled()) e = "fifo";
+    swapchain_fg = fg_any_enabled();
+    if (!e && swapchain_fg) e = "fifo";
 #endif
     VkPresentModeKHR want = !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
@@ -964,6 +980,9 @@ static void create_swapchain(void) {
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         VK_CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &g_vk.sc_views[i]));
     }
+#ifdef __ANDROID__
+    swapchain_generation++;
+#endif
 }
 
 static void recreate_swapchain(void) {
@@ -987,7 +1006,7 @@ static struct ANativeWindow *android_window(void) {
 // Ultra. 0: none asked. Asked again for a new surface (back from the background).
 static float surface_hz;
 static void surface_rate_apply(struct ANativeWindow *aw) {
-    if (!aw || surface_hz <= 0) return;
+    if (!aw) return;
     // (libnativewindow's: API 30 / 31 - looked up, the build links only libandroid)
     typedef int32_t (*SetRate)(struct ANativeWindow *, float, int8_t);
     typedef int32_t (*SetRate2)(struct ANativeWindow *, float, int8_t, int8_t);  // (API 31: always, not only seamless)
@@ -1000,8 +1019,10 @@ static void surface_rate_apply(struct ANativeWindow *aw) {
         if (lib) set1 = (SetRate)dlsym(lib, "ANativeWindow_setFrameRate"),
                  set2 = (SetRate2)dlsym(lib, "ANativeWindow_setFrameRateWithChangeStrategy");
     }
-    int32_t r = set2   ? set2(aw, surface_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, 1 /* ALWAYS */)
-                : set1 ? set1(aw, surface_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+    int8_t compatibility = surface_hz > 0 ? ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE :
+                                          ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT;
+    int32_t r = set2   ? set2(aw, surface_hz, compatibility, 1 /* ALWAYS */)
+                : set1 ? set1(aw, surface_hz, compatibility)
                        : -1;
     LOG("[vk] surface frame rate %.0f Hz asked (%d)\n", surface_hz, r);
 }
@@ -1093,6 +1114,9 @@ bool vk_frame_begin(const float clear[4]) {
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
+#ifdef __ANDROID__
+        if (!g_vk.swapchain || surface_lost) return false;
+#endif
         r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
     }
 #ifdef __ANDROID__
@@ -1156,8 +1180,8 @@ static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
 static bool g_fg_copy;  // vk_frame_end: this real frame gets an in-between one (framegen.c: its HUD mask)
 #endif
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
-void vk_frame_end(const char *shot_path) {
-    if (!cur_frame.ok) return;
+bool vk_frame_end(const char *shot_path) {
+    if (!cur_frame.ok) return false;
     if (shot_path && !swapchain_readback) {
         LOG("[vk] window screenshot skipped: unsupported surface readback\n");
         shot_path = NULL;
@@ -1202,6 +1226,7 @@ void vk_frame_end(const char *shot_path) {
         for (uint64_t i = 0; i < (uint64_t)w * h; i++) px[i * 4 + 3] = 255;
         vk_save_png(shot_path, px, w, h);
     }
+    return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -1348,6 +1373,10 @@ void backend_represent(void) {
 }
 
 #ifdef __ANDROID__
+static float lsfg_layout[4], lsfg_pv[8];
+static VkExtent2D lsfg_extent;
+static uint64_t lsfg_layout_generation;
+static bool lsfg_layout_valid;
 void vk_present_now(NvnTexture *t) {  // (the window's half of backend_present)
 #else
 void backend_present(NvnTexture *t) {
@@ -1358,7 +1387,46 @@ void backend_present(NvnTexture *t) {
     vk_end_pass();
     static const float black[4] = {0, 0, 0, 1};
     uint64_t t0 = SDL_GetTicksNS();
-    bool have = vk_frame_begin(black);
+    bool have = false;
+#ifdef __ANDROID__
+    fg_update_refresh();
+    static int previous_backend = -1, previous_enable = -1, previous_120 = -1;
+    bool enabled = fg_any_enabled();
+    if (previous_backend != g_settings.frame_gen_backend || previous_enable != enabled || previous_120 != g_settings.frame_gen_120) {
+        fg_reset_history();
+        lsfg_reset_history();
+        lsfg_layout_valid = false;
+        previous_backend = g_settings.frame_gen_backend;
+        previous_enable = enabled;
+        previous_120 = g_settings.frame_gen_120;
+    }
+    if (swapchain_fg != fg_any_enabled() && g_vk.swapchain && !surface_lost) recreate_swapchain();
+    TexBackend *generated = NULL;
+    double hold = 0;
+    int ng = lsfg_prepare(b, total_frames, swapchain_generation, &hold, &generated);
+    if (ng && (!lsfg_layout_valid || lsfg_layout_generation != swapchain_generation ||
+               lsfg_extent.width != b->width || lsfg_extent.height != b->height)) {
+        ng = 0;
+        lsfg_reset_history();
+    }
+    if (ng) {
+        uint64_t original_deadline = plat_now_ns() + (uint64_t)(hold * 1e9);
+        have = vk_frame_begin(black);
+        if (have && lsfg_layout_generation == swapchain_generation && !surface_lost) {
+            vk_present_draw(vk_cmd(), generated, lsfg_layout[0], lsfg_layout[1], lsfg_layout[2], lsfg_layout[3], lsfg_pv);
+            bars_backdrop(vk_cmd(), generated, lsfg_layout[0], lsfg_layout[1], lsfg_layout[2], lsfg_layout[3],
+                          &lsfg_pv[4], lsfg_pv[0] > 0.5f, true);
+            extern void menu_redraw(void *cmd);
+            menu_redraw((void *)vk_cmd());
+            bool shown = vk_frame_end(NULL);
+            if (shown) lsfg_frame_presented();
+            have = false;
+            if (!shown || surface_lost || lsfg_layout_generation != swapchain_generation) lsfg_reset_history();
+            else if (hold > 0) plat_sleep_until_ns(original_deadline);
+        } else lsfg_reset_history(); // a new swapchain's acquired image is reused for the original
+    }
+#endif
+    if (!have) have = vk_frame_begin(black);
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
         static int warned;
@@ -1414,6 +1482,12 @@ void backend_present(NvnTexture *t) {
         memcpy(g_shot_crop, crop, sizeof crop);
         vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
 #ifdef __ANDROID__
+        lsfg_layout[0] = (float)vx; lsfg_layout[1] = (float)vy;
+        lsfg_layout[2] = (float)vw; lsfg_layout[3] = (float)vh;
+        memcpy(lsfg_pv, pv, sizeof lsfg_pv);
+        lsfg_extent = (VkExtent2D){b->width, b->height};
+        lsfg_layout_generation = swapchain_generation;
+        lsfg_layout_valid = true;
         bars_backdrop(cb, b, vx, vy, vw, vh, crop, pv[0] > 0.5f, false);
 #endif
         static long menu_at = -1;
@@ -1454,6 +1528,10 @@ void backend_present(NvnTexture *t) {
 #endif
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
     } else {
+#ifdef __ANDROID__
+        lsfg_reset_history();
+        lsfg_layout_valid = false;
+#endif
         renderer_submit();
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
@@ -1759,6 +1837,8 @@ void backend_reset(void) {
     if (!g_vk.dev) return;
 #ifdef __ANDROID__
     vk_async_drain();
+    lsfg_reset_history();
+    lsfg_layout_valid = false;
 #endif
     vkDeviceWaitIdle(g_vk.dev);
     extern void vk_textures_reset(void);

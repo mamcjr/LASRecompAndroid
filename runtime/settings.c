@@ -183,6 +183,8 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_rate")) g_settings.fps_mode = !strcmp(val, "30") ? 1 : !strcmp(val, "60") ? 2 : 0;
         else if (!strcmp(key, "shader_int32")) g_settings.shader_int32 = atoi(val) != 0;
         else if (!strcmp(key, "frame_gen")) g_settings.frame_gen = atoi(val) != 0;
+        else if (!strcmp(key, "frame_gen_backend"))
+            g_settings.frame_gen_backend = !strcmp(val, "lsfg") ? FRAME_GEN_LSFG : FRAME_GEN_REPROJECTION;
         else if (!strcmp(key, "frame_gen_flow")) g_settings.frame_gen_flow = atoi(val) != 0;
         else if (!strcmp(key, "frame_gen_120")) g_settings.frame_gen_120 = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
@@ -287,6 +289,7 @@ void settings_save(void) {
     fprintf(f, "frame_rate = %s\n", g_settings.fps_mode == 1 ? "30" : g_settings.fps_mode == 2 ? "60" : "auto");
     fprintf(f, "shader_int32 = %d\n", g_settings.shader_int32);
     fprintf(f, "frame_gen = %d\n", g_settings.frame_gen);
+    fprintf(f, "frame_gen_backend = %s\n", g_settings.frame_gen_backend == FRAME_GEN_LSFG ? "lsfg" : "reprojection");
     fprintf(f, "frame_gen_flow = %d\n", g_settings.frame_gen_flow);
     fprintf(f, "frame_gen_120 = %d\n", g_settings.frame_gen_120);
     fprintf(f, "native_code = %d\n", g_settings.native_code);

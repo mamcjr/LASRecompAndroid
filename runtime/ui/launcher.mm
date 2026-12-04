@@ -60,7 +60,7 @@ void *ui_metal_device(void);
 #else
 // runtime/nvn/vulkan: window frames and ImGui plumbing
 bool vk_frame_begin(const float clear[4]);
-void vk_frame_end(const char *shot_path);
+bool vk_frame_end(const char *shot_path);
 void *vk_frame_cmd(void);
 bool vk_imgui_backend_init(void);
 void vk_imgui_backend_shutdown(void);
@@ -501,6 +501,46 @@ static void android_call(const char *method) {  // a static method of the activi
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(c);
     env->DeleteLocalRef(act);
+}
+
+// Native validation precedes atomic rename, so a bad import keeps the old DLL.
+#ifdef LAS_LSFG
+extern "C" {
+#include "../nvn/vulkan/lsfg/lsfg.h"
+void lsfg_dll_imported(void);
+}
+#endif
+static std::string g_lsfg_msg; // g_lock
+void launcher_pick_lsfg_dll(void) { android_call("pickLsfgDll"); }
+std::string launcher_lsfg_import_msg(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string message = g_lsfg_msg;
+    pthread_mutex_unlock(&g_lock);
+    return message;
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_lasrecomp_LASRecompActivity_nativeInstallLsfgDll(
+        JNIEnv *env, jclass, jstring temporary, jstring destination) {
+#ifdef LAS_LSFG
+    const char *src = env->GetStringUTFChars(temporary, NULL);
+    const char *dst = env->GetStringUTFChars(destination, NULL);
+    int result = src && dst ? lsfg_dll_install(src, dst) : LSFG_UNREADABLE;
+    if (src) env->ReleaseStringUTFChars(temporary, src);
+    if (dst) env->ReleaseStringUTFChars(destination, dst);
+    if (result == LSFG_OK) { lsfg_dll_imported(); return NULL; }
+    return env->NewStringUTF(lsfg_status_name(result));
+#else
+    (void)temporary; (void)destination;
+    return env->NewStringUTF("LSFG is not included in this build");
+#endif
+}
+extern "C" JNIEXPORT void JNICALL Java_com_lasrecomp_LASRecompActivity_nativeLsfgImported(
+        JNIEnv *env, jclass, jint result, jstring detail) {
+    const char *text = env->GetStringUTFChars(detail, NULL);
+    pthread_mutex_lock(&g_lock);
+    g_lsfg_msg = result == 0 ? "Lossless.dll imported. Enable LSFG to check GPU compatibility." :
+                 result == 1 ? "Import cancelled." : std::string("Import failed: ") + (text ? text : "unknown error");
+    pthread_mutex_unlock(&g_lock);
+    if (text) env->ReleaseStringUTFChars(detail, text);
 }
 
 // The log file (Driver compatibility; runtime/platform/android.c): written to a folder the player picks

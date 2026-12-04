@@ -10,6 +10,8 @@ emulation**: the Switch code becomes native ARM64 code, and the game's graphics 
 For the PC versions (Windows, macOS, Linux), features and the randomizer, see the
 [original repository](https://github.com/peiikai/LASRecomp).
 
+Android also offers experimental **LSFG 2x** alongside the existing reprojection, using your imported compatible `Lossless.dll` to interpolate the whole game picture, including HUD. See [setup and limitations](docs/ANDROID-LSFG.md). Builds include the GPL-3.0-or-later LSFG module by default; see [NOTICE.md](NOTICE.md), or build with `-PlasLsfg=false` to exclude it. The DLL is never bundled.
+
 > [!IMPORTANT]
 > Like the original, this port was made almost entirely with AI: the porting work was written by Claude (Opus 5.5,
 > by Anthropic, through Claude Code), with subsequent development assisted by **GPT Astra** and **GPT Sol 6.1**
