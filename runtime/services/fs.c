@@ -33,10 +33,26 @@ static int romfs_fd = -1;
 // romfs.bin, its image made up from that folder (romfs_build.h romfs_virtual) - romfs_fd is then VIRT_FD, and every
 // read of the image goes through img_pread. Kept over a reboot (the same files). From BOTWRecompAndroid (f1d15ba).
 #define VIRT_FD (-2)
+// A read into guest memory: its pages were made writable first (plat_write_prepare), but the render thread may ask
+// about them again before the kernel's copy reaches them - read-only again, and pread fails with EFAULT or stops
+// short (the rest went zero-filled, the game told all of it came). Reopened, and read on from where it stopped, a few
+// times. (After peanuts-native #1449, MIT.)
+static ssize_t guest_pread(int fd, void *dst, size_t n, uint64_t off) {
+    size_t done = 0;
+    for (int tries = 0; done < n;) {
+        ssize_t r = pread(fd, (uint8_t *)dst + done, n - done, (off_t)(off + done));
+        if (r > 0) { done += (size_t)r; continue; }
+        if (r == 0) break;  // (the end of the file)
+        if (errno == EINTR) continue;
+        if (errno != EFAULT || ++tries > 8) return done ? (ssize_t)done : -1;
+        plat_write_prepare((uint64_t)(uintptr_t)dst + done, n - done);
+    }
+    return (ssize_t)done;
+}
 static RomfsVirtual *romfs_virt;
 static ssize_t img_pread(int fd, void *dst, size_t n, uint64_t off) {
     if (fd == VIRT_FD) return romfs_virt ? (ssize_t)romfs_virtual_read(romfs_virt, dst, n, off) : -1;
-    return pread(fd, dst, n, (off_t)off);
+    return guest_pread(fd, dst, n, off);
 }
 static uint64_t img_size(int fd) {
     if (fd == VIRT_FD) return romfs_virt ? romfs_virtual_size(romfs_virt) : 0;
@@ -45,6 +61,7 @@ static uint64_t img_size(int fd) {
 }
 #else
 #define img_pread(fd, dst, n, off) pread(fd, dst, n, (off_t)(off))
+#define guest_pread(fd, dst, n, off) pread(fd, dst, n, (off_t)(off))
 static uint64_t img_size(int fd) {
     struct stat sb;
     fstat(fd, &sb);
@@ -374,7 +391,7 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
                 if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                r = in < ov[i].size ? guest_pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -734,7 +751,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (!b || off < 0 || size < 0) { resp->result = MAKE_RESULT(2, 6001); break; }
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
-        ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        ssize_t n = guest_pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, (uint64_t)off);
         if (n < 0) resp->result = errno_result();
         if (n > 0 && !f->scratch && strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
