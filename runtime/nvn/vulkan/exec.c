@@ -1848,6 +1848,56 @@ static void subst_glsl(ShaderInfo *si, uint64_t addr, const char *suffix) {
 }
 #endif
 
+#ifdef __ANDROID__
+// A draw whose program or pipeline is still building is skipped - the object missing for that frame. Off Adreno the
+// driver's compiles are slower and the skips last: a PowerVR BXM-8-256 skipped ~10,000 draws every 6 s for minutes in
+// the Mysterious Forest while its pipelines built, the scene drawn without them (issue #17, "metallic"). Most builds
+// end within a few ms: wait for them, within a budget per frame (LARECOMP_PIPE_WAIT_US, default 4000 off Adreno, 0 on
+// Adreno and to skip as before; never running a build here, so it stays bounded), and skip only past it.
+static pthread_mutex_t build_done_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t build_done_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t stat_pipewait_ok, stat_pipewait_late;
+
+static void build_done(void) {  // (a program or pipeline left state 0)
+    pthread_mutex_lock(&build_done_lock);
+    pthread_cond_broadcast(&build_done_cond);
+    pthread_mutex_unlock(&build_done_lock);
+}
+
+static bool wait_built(_Atomic int *state) {  // true: ready (state 1) within this frame's budget
+    static int64_t budget = -1;
+    if (budget < 0) {
+        const char *e = getenv("LARECOMP_PIPE_WAIT_US");
+        budget = e ? atoll(e) * 1000 : g_vk.props.vendorID != 0x5143 ? 4000000 : 0;
+    }
+    if (!budget) return false;
+    static uint64_t frame = ~0ull;
+    static int64_t spent;
+    uint64_t f = renderer_present_count();
+    if (f != frame) frame = f, spent = 0;
+    if (spent >= budget) return false;
+    uint64_t t0 = plat_now_ns();
+    while (!atomic_load_explicit(state, memory_order_acquire) && (int64_t)(plat_now_ns() - t0) < budget - spent) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 500000;
+        if (until.tv_nsec >= 1000000000L) until.tv_sec++, until.tv_nsec -= 1000000000L;
+        pthread_mutex_lock(&build_done_lock);
+        if (!atomic_load_explicit(state, memory_order_acquire)) pthread_cond_timedwait(&build_done_cond, &build_done_lock, &until);
+        pthread_mutex_unlock(&build_done_lock);
+    }
+    spent += (int64_t)(plat_now_ns() - t0);
+    bool ok = atomic_load_explicit(state, memory_order_acquire) == 1;
+    if (ok) stat_pipewait_ok++; else stat_pipewait_late++;
+    if (!((stat_pipewait_ok + stat_pipewait_late) & 511))
+        LOG("[vk] pipewait: %llu built in time, %llu skipped past the budget\n", (unsigned long long)stat_pipewait_ok,
+            (unsigned long long)stat_pipewait_late);
+    return ok;
+}
+#else
+static inline bool wait_built(_Atomic int *state) { (void)state; return false; }  // (skips as they were)
+#endif
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     size_t nv = 0, nf = 0;
@@ -1870,6 +1920,9 @@ static void compile_program(void *arg) {
     p->layout = make_layout(p, 2, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT);
     atomic_fetch_add(&stat_compiles, 1);
     atomic_store(&p->state, p->vs && p->fs ? 1 : 2);
+#ifdef __ANDROID__
+    build_done();  // (wait_built; the failures above wake it by its 0.5 ms polls)
+#endif
 }
 
 #ifdef __ANDROID__
@@ -2557,6 +2610,9 @@ static void build_pipeline(void *arg) {
 #endif
     atomic_fetch_add(&stat_compiles, 1);
     atomic_store(&pp->state, r == VK_SUCCESS ? 1 : 2);
+#ifdef __ANDROID__
+    build_done();  // (wait_built)
+#endif
 }
 
 // ================================================================== feedback snapshots (renderer.m resolve_feedback)
@@ -3687,9 +3743,18 @@ static int gres_need(uint64_t lo, uint64_t hi) {
 
 static bool gres_prepare(const GcRange *r, int m, bool store) {
     if (!gres_init()) return false;
-    {   // LARECOMP_GMISS: the arena's state every ~5 s
+    {   // the arena's state every ~5 s: always with LARECOMP_GMISS, else when draws fell back to the plain copies (what
+        // a player's log needs to tell a flicker apart - their copies lag a frame)
         static uint64_t last;
-        if (getenv("LARECOMP_GMISS") && renderer_present_count() - last >= 300) {
+        static int gmiss = -1;
+        if (gmiss < 0) gmiss = getenv("LARECOMP_GMISS") != NULL;
+        bool fell = stat_gres_fail[0] || stat_gres_fail[1] || stat_gres_fail[2] || stat_gres_fail[3];
+        if (renderer_present_count() - last >= 300 && !gmiss && !fell) {
+            last = renderer_present_count();
+            stat_gres_sync = 0;
+            memset(stat_gres_fail, 0, sizeof stat_gres_fail);
+        }
+        if (renderer_present_count() - last >= 300) {
             last = renderer_present_count();
             int live = 0;
             for (int i = 0; i < ga_nres; i++) live += ga_res[i].live;
@@ -4832,7 +4897,7 @@ static void draw_(CmdRec *r, bool indexed) {
         fkey.no_ds_write = !st.rt.depth || !((st.ds[0] && st.ds[1]) || (st.ds[3] && ((st.stencil_mask[0] | st.stencil_mask[1]) & 0xFF)));
 #endif
     Prog *pr = get_program(st.program, &vkey, &fkey);
-    if (!pr || atomic_load(&pr->state) != 1) { stat_skipped++; return; }
+    if (!pr || (atomic_load(&pr->state) != 1 && !wait_built(&pr->state))) { stat_skipped++; return; }
     g_mirror_w = 0;
 #ifdef __ANDROID__
     bool scene_composite = false;  // (frame generation copies the picture right after it: framegen.c)
@@ -5011,7 +5076,7 @@ static void draw_(CmdRec *r, bool indexed) {
         last_pipeline = pp;
         pipeline_dirty = false;
     }
-    if (atomic_load(&pp->state) != 1) { stat_skipped++; return; }
+    if (atomic_load(&pp->state) != 1 && !wait_built(&pp->state)) { stat_skipped++; return; }
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
     uint64_t prof_td_ = prof ? SDL_GetTicksNS() : 0;
