@@ -1707,6 +1707,7 @@ typedef struct {
 #ifdef __ANDROID__
     bool prep, pcopy, pbda;      // (shader preparation: translated for the global memory mode the game will use)
     uint64_t prep_vh, prep_fh;   // (prepared: its shaders' code hashes)
+    _Atomic bool prep_taken;     // (prepared: its compile started - by the preparation's workers or, first, the game's)
 #endif
 } Prog;
 
@@ -1753,12 +1754,27 @@ static void prep_put(PrepEnt **t, size_t *cap, size_t *n, uint64_t key, void *ob
 // A preparation's builds, counted (renderer_prepare_pending): on threads of their own, all the cores but one - the
 // game's workers (run_job) leave room for the game, but on the start screen nothing else runs (a cold preparation
 // took 96 s on 4 workers). LARECOMP_PREP_WORKERS=<n>: that many.
+// A preparation skipped from the start screen (PLAY again) leaves its builds queued, and the game starts with them: a
+// PowerVR BXM-8-256 skipped ~10,000 draws every 2 s for minutes (issue #17) - the game's prepared programs waited
+// their turn in that queue, its own builds shared the CPU with all of it. While the game draws: the programs it
+// asks for are compiled now on its workers (prep_taken: once), and only PREP_BG_WORKERS of these go on with the rest.
+#define PREP_BG_WORKERS 2
+static _Atomic bool prep_game_on;  // (the game has drawn since the preparation began)
+static bool prep_priority(void) {  // (LARECOMP_PREP_NO_PRIORITY, tests: the queue as it was)
+    static int on = -1;
+    if (on < 0) on = !getenv("LARECOMP_PREP_NO_PRIORITY");
+    return on;
+}
 static Job *pjobs_head, *pjobs_tail;
 static pthread_mutex_t pjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *prep_worker(void *a) {
-    (void)a;
+    int index = (int)(intptr_t)a;
     for (;;) {
+        while (index >= PREP_BG_WORKERS && atomic_load(&prep_game_on)) {
+            struct timespec ts = {0, 20000000};
+            nanosleep(&ts, NULL);
+        }
         pthread_mutex_lock(&pjobs_lock);
         while (!pjobs_head) pthread_cond_wait(&pjobs_cond, &pjobs_lock);
         Job *j = pjobs_head;
@@ -1781,7 +1797,7 @@ static void prep_job(void (*fn)(void *), void *arg) {
         if (getenv("LARECOMP_PREP_WORKERS")) n = atoi(getenv("LARECOMP_PREP_WORKERS"));
         if (n < 1) n = 1;
         if (n > 12) n = 12;
-        for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, prep_worker, NULL); }
+        for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, prep_worker, (void *)(intptr_t)i); }
     }
     Job *j = malloc(sizeof *j);
     j->fn = fn; j->arg = arg; j->next = NULL;
@@ -1851,9 +1867,11 @@ static void subst_glsl(ShaderInfo *si, uint64_t addr, const char *suffix) {
 #ifdef __ANDROID__
 // A draw whose program or pipeline is still building is skipped - the object missing for that frame. Off Adreno the
 // driver's compiles are slower and the skips last: a PowerVR BXM-8-256 skipped ~10,000 draws every 6 s for minutes in
-// the Mysterious Forest while its pipelines built, the scene drawn without them (issue #17, "metallic"). Most builds
-// end within a few ms: wait for them, within a budget per frame (LARECOMP_PIPE_WAIT_US, default 4000 off Adreno, 0 on
-// Adreno and to skip as before; never running a build here, so it stays bounded), and skip only past it.
+// the Mysterious Forest while its pipelines built, the scene drawn without them (issue #17, "metallic"). Wait for them,
+// within a budget per frame (LARECOMP_PIPE_WAIT_US, default 4000 off Adreno, 0 on Adreno and to skip as before; never
+// running a build here, so it stays bounded), and skip only past it. A small help: most builds take longer than that
+// (POCO F7 Ultra, PowerVR-like settings, cold caches: 6% fewer skips, the same fps). The main one for #17 was the
+// skipped preparation's queue (prep_game_on).
 static pthread_mutex_t build_done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t build_done_cond = PTHREAD_COND_INITIALIZER;
 static uint64_t stat_pipewait_ok, stat_pipewait_late;
@@ -1924,6 +1942,13 @@ static void compile_program(void *arg) {
     build_done();  // (wait_built; the failures above wake it by its 0.5 ms polls)
 #endif
 }
+
+#ifdef __ANDROID__
+static void compile_prepared(void *arg) {  // a prepared program's compile: from the preparation's queue or the game's
+    Prog *p = arg;
+    if (!atomic_exchange(&p->prep_taken, true)) compile_program(p);
+}
+#endif
 
 #ifdef __ANDROID__
 static uint64_t hmix(uint64_t h, const void *p, size_t n);  // (below; LARECOMP_DUMP_FS)
@@ -2049,7 +2074,7 @@ static void translate_program(void *arg) {
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
 #ifdef __ANDROID__
-    if (p->prep) { prep_job(compile_program, p); return; }
+    if (p->prep) { prep_job(compile_prepared, p); return; }
 #endif
     run_job(compile_program, p);
 }
@@ -2090,9 +2115,13 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         if (vh && fh) {
             uint64_t ck = prog_content_key(vh, fh, vkey, fkey, xcfg_hash(xcfg(gcopy_mode, gmem_bda != 0)));
             Prog *pp = prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
+            if (!atomic_load(&prep_game_on) && prep_priority()) atomic_store(&prep_game_on, true);
             if (pp) {
                 prog_tab[slot].key = h;
                 prog_tab[slot].prog = pp;
+                // still in the preparation's queue (it was skipped): compiled now, on the game's workers
+                if (atomic_load(&pp->state) == 0 && !atomic_load(&pp->prep_taken) && prep_priority())
+                    run_job(compile_prepared, pp);
                 return pp;
             }
             shader_first_visit("program", vh, fh, ck);
@@ -4635,7 +4664,10 @@ void renderer_prepare_tag(char *out, size_t n) {
 }
 
 static _Atomic int prep_pipe_dups;  // records whose pipeline another record already made
-bool renderer_prepare_begin(void) { return g_vk.dev != VK_NULL_HANDLE; }
+bool renderer_prepare_begin(void) {
+    atomic_store(&prep_game_on, false);  // (all its workers again: nothing else runs on the start screen)
+    return g_vk.dev != VK_NULL_HANDLE;
+}
 int renderer_prepare_pending(void) { return prep_pending; }
 int renderer_prepare_queued(void) { return prep_queued; }
 void renderer_prepare_end(void) {

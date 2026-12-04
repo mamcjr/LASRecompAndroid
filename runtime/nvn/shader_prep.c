@@ -603,7 +603,8 @@ static bool prep_run_locked(const char *root, void (*progress)(int done, int tot
         free(df);
         if (progress && (++done & 7) == 0) report(progress, done, total);
     }
-    while (!(cancel && *cancel) && renderer_prepare_pending()) {  // (the last builds)
+    // (the last builds; LARECOMP_PREP_NO_DRAIN, tests: not waited for - PLAY again on the start screen)
+    while (!(cancel && *cancel) && !getenv("LARECOMP_PREP_NO_DRAIN") && renderer_prepare_pending()) {
         if (progress) report(progress, done, total);
         struct timespec ts = {0, 5000000};
         nanosleep(&ts, NULL);
