@@ -3455,10 +3455,63 @@ static void gfast_finish(VkCommandBuffer cb) {
 // What a storing shader wrote goes back to guest memory once its submission is done (gcopy_retire: from vk_transient
 // before the ring reuses a chunk, and after every wait). Without this, global loads read zero: the game's text is
 // drawn by a vertex shader that reads its vertices that way (nothing of it showed).
-typedef struct { const uint8_t *src; uint64_t addr, len, seq; uint8_t *shadow; const uint64_t *bseq; } GcBack;  // (arena)
+typedef struct { const uint8_t *src; uint64_t addr, len, seq; uint8_t *shadow; const uint64_t *bseq; uint8_t *pre; } GcBack;  // (arena)
 static GcBack gc_back[256];
 static int gc_nback;
 static pthread_mutex_t gc_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t stat_gc_dropped;  // (write-backs lost to a full queue: the [gres] line)
+// (gc_lock held) every draw that stores to a range queued it again in the same submission: once is enough
+static void gc_back_add(GcBack g) {
+    for (int i = 0; i < gc_nback; i++)
+        if (gc_back[i].seq == g.seq && gc_back[i].addr == g.addr && gc_back[i].len == g.len && gc_back[i].src == g.src)
+            { free(g.pre); return; }
+    if (gc_nback < 256) gc_back[gc_nback++] = g;
+    else stat_gc_dropped++, free(g.pre);
+}
+
+// What a storing shader wrote goes back into guest memory word by word: only the 8-byte words the GPU changed (against
+// what was uploaded - the arena's shadow, a plain copy's pre), each by compare-and-swap expecting that value, so a word
+// the game's threads wrote since - even while this runs - stays theirs. Checking a block ("the GPU changed it, the CPU
+// didn't") and then memcpy'ing it whole, or a plain copy's whole range, lost a game write made in between - in the
+// 4 KB margin before each bound buffer and the gaps merged in (gcopy_ranges), where the game's heap keeps its block
+// headers and free-list links: BOTWRecompAndroid #401 (Mali-G1, copy mode) hung walking a heap free list that looped.
+// Unaligned ends byte by byte, the same rule. LARECOMP_GCOPY_WHOLE=1: whole blocks and ranges, as before.
+static bool gcopy_whole(void) {
+    static int whole = -1;
+    if (whole < 0) whole = getenv("LARECOMP_GCOPY_WHOLE") && atoi(getenv("LARECOMP_GCOPY_WHOLE"));
+    return whole;
+}
+static void gcopy_back_changed(uint8_t *g, const uint8_t *src, const uint8_t *pre, uint64_t n) {
+    static uint64_t kept, told, next_log = 1;
+    uint64_t k0 = kept, i = 0;
+    for (; i < n && ((uintptr_t)(g + i) & 7); i++) {  // (the head, to 8-byte alignment)
+        if (src[i] == pre[i]) continue;
+        if (g[i] == pre[i]) g[i] = src[i]; else kept++;
+    }
+    for (; i + 8 <= n; i += 8) {
+        uint64_t sv, pv;
+        memcpy(&sv, src + i, 8);
+        memcpy(&pv, pre + i, 8);
+        if (sv == pv) continue;  // (the GPU didn't change it: the game's, whatever it holds now)
+        uint64_t expect = pv;
+        if (__atomic_compare_exchange_n((uint64_t *)(g + i), &expect, sv, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+        kept++;  // (the game wrote it since the upload: kept - a whole copy undid it)
+        if (told < 20) {
+            told++;
+            LOG("[vk] copy-back: a word the game wrote meanwhile kept, at heap+%llx (GPU %016llx, game %016llx, before %016llx)\n",
+                (unsigned long long)((uintptr_t)(g + i) - HEAP_BASE), (unsigned long long)sv, (unsigned long long)expect,
+                (unsigned long long)pv);
+        }
+    }
+    for (; i < n; i++) {  // (the tail)
+        if (src[i] == pre[i]) continue;
+        if (g[i] == pre[i]) g[i] = src[i]; else kept++;
+    }
+    if (kept != k0 && kept >= next_log) {  // (1, 2, 4, 8... so far)
+        next_log = kept * 2;
+        LOG("[vk] copy-back: %llu game writes kept so far (a whole copy undid them)\n", (unsigned long long)kept);
+    }
+}
 
 static void gcopy_retire(uint64_t done) {
     pthread_mutex_lock(&gc_lock);
@@ -3466,7 +3519,10 @@ static void gcopy_retire(uint64_t done) {
     for (int i = 0; i < gc_nback; i++) {
         if (gc_back[i].seq <= done) {
             if (!gc_back[i].shadow) {
-                memcpy((void *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].len);
+                if (gc_back[i].pre) {
+                    gcopy_back_changed((uint8_t *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].pre, gc_back[i].len);
+                    free(gc_back[i].pre);
+                } else memcpy((void *)(uintptr_t)gc_back[i].addr, gc_back[i].src, gc_back[i].len);
                 continue;
             }
             // (the arena: 256 bytes at a time, what the GPU changed since the last upload - the shadow - and the CPU
@@ -3482,7 +3538,8 @@ static void gcopy_retire(uint64_t done) {
                 // GPU's and wrote them over the CPU's: the game's allocator lists looped, the game hung)
                 if (gc_back[i].bseq[b / 256] > gc_back[i].seq) continue;
                 if (!memcmp(src + b, sh + b, n) || memcmp(g + b, sh + b, n)) continue;  // (GPU unchanged / CPU wrote)
-                memcpy(g + b, src + b, n);
+                if (gcopy_whole()) memcpy(g + b, src + b, n);
+                else gcopy_back_changed(g + b, src + b, sh + b, n);
                 memcpy(sh + b, src + b, n);
             }
         } else gc_back[k++] = gc_back[i];
@@ -3777,10 +3834,10 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
         static uint64_t last;
         static int gmiss = -1;
         if (gmiss < 0) gmiss = getenv("LARECOMP_GMISS") != NULL;
-        bool fell = stat_gres_fail[0] || stat_gres_fail[1] || stat_gres_fail[2] || stat_gres_fail[3];
+        bool fell = stat_gres_fail[0] || stat_gres_fail[1] || stat_gres_fail[2] || stat_gres_fail[3] || stat_gc_dropped;
         if (renderer_present_count() - last >= 300 && !gmiss && !fell) {
             last = renderer_present_count();
-            stat_gres_sync = 0;
+            stat_gres_sync = 0, stat_gc_dropped = 0;
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
         }
         if (renderer_present_count() - last >= 300) {
@@ -3788,11 +3845,13 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             int live = 0;
             for (int i = 0; i < ga_nres; i++) live += ga_res[i].live;
             LOG("[gres] frame %llu: %d resident ranges (%d entries), %.1f of %llu MB, %d learned, %.1f KB synced; plain copies "
-                "instead: %llu no entry/space, %llu table full, %llu ring, %llu too big; %llu learned ranges left out\n",
+                "instead: %llu no entry/space, %llu table full, %llu ring, %llu too big; %llu learned ranges left out; "
+                "%llu write-backs dropped (queue full)\n",
                 (unsigned long long)last, live, ga_nres, ga_res_top / 1048576.0, (unsigned long long)(GA_RES >> 20), gl_n,
                 stat_gres_sync / 1024.0, (unsigned long long)stat_gres_fail[0], (unsigned long long)stat_gres_fail[1],
-                (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_fail[4]);
-            stat_gres_sync = 0;
+                (unsigned long long)stat_gres_fail[2], (unsigned long long)stat_gres_fail[3], (unsigned long long)stat_gres_fail[4],
+                (unsigned long long)stat_gc_dropped);
+            stat_gres_sync = 0, stat_gc_dropped = 0;
             memset(stat_gres_fail, 0, sizeof stat_gres_fail);
         }
     }
@@ -3858,9 +3917,8 @@ static bool gres_prepare(const GcRange *r, int m, bool store) {
             // also reads what its compute shaders wrote as uniform buffers, vertices and textures, which come from
             // guest memory (gcopy_retire, at the game's waits)
             pthread_mutex_lock(&gc_lock);
-            if (gc_nback < 256)
-                gc_back[gc_nback++] = (GcBack){ga_ptr + e->off + (lo - e->lo), HEAP_BASE + lo, hi - lo, vk_pending_seq(),
-                                               e->shadow + (lo - e->lo), e->bseq + (lo - e->lo) / 256};
+            gc_back_add((GcBack){ga_ptr + e->off + (lo - e->lo), HEAP_BASE + lo, hi - lo, vk_pending_seq(),
+                                 e->shadow + (lo - e->lo), e->bseq + (lo - e->lo) / 256});
             pthread_mutex_unlock(&gc_lock);
             continue;
         }
@@ -3912,6 +3970,7 @@ static VkDescriptorBufferInfo gmiss_info(void) {
 
 static void gres_reset(void) {
     pthread_mutex_lock(&gc_lock);
+    for (int i = 0; i < gc_nback; i++) free(gc_back[i].pre);
     gc_nback = 0;  // (their shadow / bseq pointers and guest addresses belong to the boot being torn down)
     pthread_mutex_unlock(&gc_lock);
     for (int i = 0; i < ga_nres; i++) { free(ga_res[i].shadow); free(ga_res[i].bseq); }
@@ -4030,8 +4089,12 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
         gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
         gmap_tab[i * 4 + 1] = (uint32_t)len;
         gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
-        if (r[i].store && !gres_init() && gc_nback < 256)
-            gc_back[gc_nback++] = (GcBack){(const uint8_t *)gc_span.ptr + off, HEAP_BASE + r[i].lo, len, seq, NULL, NULL};
+        if (r[i].store && !gres_init()) {
+            // (the range as it is now, kept: gcopy_retire writes back only what the GPU changed from it)
+            uint8_t *pre = gcopy_whole() ? NULL : malloc(len);
+            if (pre) memcpy(pre, (const uint8_t *)gc_span.ptr + off, len);
+            gc_back_add((GcBack){(const uint8_t *)gc_span.ptr + off, HEAP_BASE + r[i].lo, len, seq, NULL, NULL, pre});
+        }
         off += (len + 255) & ~255ull;
     }
     pthread_mutex_unlock(&gc_lock);
