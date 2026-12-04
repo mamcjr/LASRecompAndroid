@@ -42,6 +42,19 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
 
 > **Pix (Brazil only — random key):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## New in 0.5.12
+
+Fixes for missing draws on slower GPUs after the shader preparation is skipped, for the memory path Mali GPUs use, and better crash logs.
+
+[Download the v0.5.12 preview APK](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.12).
+
+- **Missing draws after skipping the shader preparation** (#17): PLAY again during the preparation left the game's shaders waiting at the end of its queue, and a slow GPU drew the scene without them for minutes (the "metallic" look). The shaders the game asks for now go first; the rest goes on in the background.
+- **What the GPU writes into the game's memory, on Mali** (#2): it went back in whole blocks and could undo the game's own writes (a hang on Mali in BOTWRecompAndroid). Only the words the GPU changed go back now.
+- **Game file reads, on Mali**: a read that failed halfway while the app checked that memory came back partly zero; such reads are retried (after peanuts-native).
+- **Logs**: an uncaught C++ exception ("no function at 0", #21) is named with the code that threw it; on Mali the log shows draws that fell back to slower copies (#2).
+
+Validation: on the POCO F7 Ultra, area changes at 30 fps; with a PowerVR-like path simulated and the preparation skipped, 40,688 draws skipped before and 21,721 now; a Mali-like path gave the same picture and frame rate. Not tested on a real Mali or PowerVR here.
+
 ## New in 0.5.11
 
 Fixes for Mali GPUs (lighting, textures) and for a crash when closing the app.

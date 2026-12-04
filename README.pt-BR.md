@@ -42,6 +42,19 @@ A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de 
 
 > **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## Novidades da 0.5.12
+
+Correções para desenhos faltando em GPUs mais lentas depois de pular a preparação dos shaders, para o caminho de memória que as GPUs Mali usam, e logs melhores para fechamentos com erro.
+
+[Baixe o APK de preview v0.5.12](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.12).
+
+- **Desenhos faltando depois de pular a preparação dos shaders** (#17): tocar em Jogar de novo durante a preparação deixava os shaders do jogo esperando no fim da fila dela, e uma GPU lenta desenhava a cena sem eles por minutos (o visual "metálico"). Agora os shaders que o jogo pede passam na frente; o resto continua no fundo.
+- **O que a GPU escreve na memória do jogo, na Mali** (#2): voltava em blocos inteiros e podia desfazer o que o próprio jogo escreveu (um travamento na Mali no BOTWRecompAndroid). Agora só voltam as palavras que a GPU mudou.
+- **Leitura dos arquivos do jogo, na Mali**: uma leitura que falhava no meio enquanto o app conferia aquela memória voltava em parte com zeros; agora ela é repetida (a partir do peanuts-native).
+- **Logs**: uma exceção C++ não tratada ("no function at 0", #21) mostra qual foi e o código que a lançou; na Mali o log mostra os desenhos que usaram as cópias mais lentas (#2).
+
+Validação: no POCO F7 Ultra, trocas de área a 30 fps; simulando o caminho de uma PowerVR com a preparação pulada, 40.688 desenhos pulados antes e 21.721 agora; o caminho da Mali deu a mesma imagem e o mesmo fps. Não testado numa Mali ou PowerVR de verdade aqui.
+
 ## Novidades da 0.5.11
 
 Correções para GPUs Mali (iluminação, texturas) e para um fechamento com erro ao sair do app.
