@@ -2124,6 +2124,7 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
     maxwell_static_stacks = c->static_stacks;
     maxwell_structured = c->structured;
     maxwell_no_switch = c->no_switch;
+    maxwell_old_adreno = old_adreno();
     maxwell_no_local_struct = c->no_local_struct;
     maxwell_native_half = c->native_half;
     maxwell_fast_minmax = c->fast_minmax;
@@ -4781,6 +4782,16 @@ static void build_compute(void *arg) {
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
     if (r != VK_SUCCESS) LOG("[compute] pipeline failed: %d\n", r);
 }
+#ifdef __ANDROID__
+// A prepared compute program's build: from the preparation's queue or, first, the game's (compute_program) - as
+// compile_prepared for the draws' programs. Without it a compute shader the game needs waited for the whole skipped
+// preparation's queue on its 2 background workers: minutes of skipped dispatches - BowWow (the chain chomp at Mabe
+// Village) never drawn, its model posed by that dispatch (2026-12-05)
+static void build_compute_prepared(void *arg) {
+    CsProg *cp = arg;
+    if (!atomic_exchange(&cp->p.prep_taken, true)) build_compute(cp);
+}
+#endif
 
 static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[256];  // compute programs by code address
 
@@ -4806,7 +4817,7 @@ static void translate_compute(void *arg) {
     }
     save_glsl(cp->si->msl, cp->addr, "cs");
 #ifdef __ANDROID__
-    if (cp->p.prep) { prep_job(build_compute, cp); return; }
+    if (cp->p.prep) { prep_job(build_compute_prepared, cp); return; }
 #endif
     run_job(build_compute, cp);
 }
@@ -4816,7 +4827,15 @@ static CsProg *compute_program(NvnProgram *np) {
     if (!ss->code_addr) return NULL;
     struct CsEnt *tab = g_cs_tab;
     int n = g_cs_n;
-    for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr) return tab[i].cp;
+    for (int i = 0; i < n; i++)
+        if (tab[i].addr == ss->code_addr) {
+#ifdef __ANDROID__
+            CsProg *c = tab[i].cp;  // (a prepared one whose translation had not finished when first asked for)
+            if (c && c->p.prep && atomic_load(&c->p.state) == 0 && c->si && !atomic_load(&c->p.prep_taken) && prep_priority())
+                run_job(build_compute_prepared, c);
+#endif
+            return tab[i].cp;
+        }
 #ifdef __ANDROID__
     {   // prepared before the game (the same code, local size and translator switches)
         uint32_t local[3];
@@ -4828,8 +4847,12 @@ static CsProg *compute_program(NvnProgram *np) {
         if (ch) {
             uint64_t ck = cs_content_key(ch, local, xcfg_hash(xcfg(gcopy_mode, gmem_bda != 0)));
             CsProg *pc = prep_cs_n ? PREP_GET(prep_cs, ck) : NULL;
+            if (!atomic_load(&prep_game_on) && prep_priority()) atomic_store(&prep_game_on, true);
             if (pc) {
                 if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = pc; g_cs_n = n + 1; }
+                // still in the preparation's queue (it was skipped): built now, on the game's workers
+                if (atomic_load(&pc->p.state) == 0 && pc->si && !atomic_load(&pc->p.prep_taken) && prep_priority())
+                    run_job(build_compute_prepared, pc);
                 return pc;
             }
             if (shader_rec_recording()) {
@@ -4888,6 +4911,16 @@ void renderer_prepare_tag(char *out, size_t n) {
     snprintf(out, n, "translator %s | %s | %s %s %#x | memory %s | xcfg %016llx", SHADER_TRANSLATOR_ID,
              g_vk.props.deviceName, d.driverName, d.driverInfo, g_vk.props.driverVersion,
              copy ? "copy" : bda ? "placed, pointer" : "placed", (unsigned long long)xcfg_hash(xcfg(copy, bda)));
+}
+
+// Qualcomm's driver (Adreno 540, 2019) keeps no compute pipeline in the pipeline cache (its data stayed a header
+// after one was built), so each start compiled the game's compute shaders again at first use - the chain chomp's
+// (BowWow, Mabe Village; 52 s, 12.5 s with maxwell/translate.c's changes for this driver), the dog not drawn
+// meanwhile (2026-12-05): the list's compute shaders are prepared at boot there (shader_prep_boot), in the
+// background. LARECOMP_NO_CS_PREP=1: not.
+bool renderer_prepare_compute_at_boot(void) {
+    extern bool vk_driver_is_qualcomm(void);
+    return g_vk.dev && vk_driver_is_qualcomm() && old_adreno() && !getenv("LARECOMP_NO_CS_PREP");
 }
 
 static _Atomic int prep_pipe_dups;  // records whose pipeline another record already made
