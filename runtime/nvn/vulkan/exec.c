@@ -2066,7 +2066,9 @@ static bool structure_on(void) {
     static int on = -1;
     if (on < 0) {
         extern bool vk_driver_is_qualcomm(void);
-        on = !getenv("LARECOMP_NO_STRUCTURE") && (!vk_driver_is_qualcomm() || getenv("LARECOMP_STRUCTURE"));
+        // (Adreno 5xx, driver 2019: its compiler takes the structured form - the Field lit pass 42 -> 19.5 ms)
+        on = !getenv("LARECOMP_NO_STRUCTURE") &&
+             (!vk_driver_is_qualcomm() || getenv("LARECOMP_STRUCTURE") || old_adreno());
         if (!on && vk_driver_is_qualcomm()) LOG("[vk] Qualcomm's driver: shaders keep their branch state machine (its compiler)\n");
     }
     return on;
