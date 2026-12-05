@@ -23,14 +23,45 @@ static VkFormat depth24_stencil8(void) {
     static VkFormat f;
     if (!f) {
         const char *e = getenv("LARECOMP_VK_D24");
+        bool no24 = e && !atoi(e);
+        VkFormatProperties p24, p32;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D24_UNORM_S8_UINT, &p24);
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &p32);
+        VkFormatFeatureFlags f24 = p24.optimalTilingFeatures, f32 = p32.optimalTilingFeatures;
+        // need: what texture_create asks of a depth target (else it becomes RGBA8: Adreno 540 has no D32S8 at all, and
+        // its D24S8 has no blits); want: that, plus the copies and blits the game does with depth
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VkFormatFeatureFlags want = need | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                    VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if (!no24 && (f24 & want) == want) f = VK_FORMAT_D24_UNORM_S8_UINT;
+        else if ((f32 & want) == want) f = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        else if (!no24 && (f24 & need) == need) f = VK_FORMAT_D24_UNORM_S8_UINT;
+        else if ((f32 & need) == need) f = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        else f = (f32 & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) && no24 ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
+        VkFormatFeatureFlags ff = f == VK_FORMAT_D24_UNORM_S8_UINT ? f24 : f32;
+        LOG("[vk] depth24 stencil8: %s (features D24S8 %#x, D32S8 %#x)%s\n",
+            f == VK_FORMAT_D24_UNORM_S8_UINT ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT", (unsigned)f24, (unsigned)f32,
+            (ff & want) == want ? "" : (ff & need) == need ? ": no depth blits" : ": not usable as a depth target");
+    }
+    return f;
+}
+
+// R11G11B10F (NVN 0x3F, the game's HDR scene targets) as itself where the GPU renders and blends into it; else
+// RGBA16F, which holds every value of it (Adreno 540: B10G11R11_UFLOAT is no colour attachment - every draw into the
+// scene targets was dropped, a black picture). LARECOMP_VK_R11G11B10=0: RGBA16F anyway.
+static VkFormat r11g11b10_target(void) {
+    static VkFormat f;
+    if (!f) {
         VkFormatProperties p;
-        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D24_UNORM_S8_UINT, &p);
-        VkFormatFeatureFlags want = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-                                    VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &p);
+        VkFormatFeatureFlags want = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        const char *e = getenv("LARECOMP_VK_R11G11B10");
         bool ok = (p.optimalTilingFeatures & want) == want && !(e && !atoi(e));
-        f = ok ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
-        LOG("[vk] depth24 stencil8: %s\n", ok ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT");
+        f = ok ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+        LOG("[vk] r11g11b10f targets: %s (features %#x)\n", ok ? "B10G11R11_UFLOAT" : "R16G16B16A16_SFLOAT",
+            (unsigned)p.optimalTilingFeatures);
     }
     return f;
 }
@@ -88,7 +119,7 @@ static VkFmt fmt_of(uint32_t f) {
     case 0x3C: return (VkFmt){VK_FORMAT_R5G6B5_UNORM_PACK16};
     case 0x3D: return (VkFmt){VK_FORMAT_A2B10G10R10_UNORM_PACK32};
     case 0x3E: return (VkFmt){VK_FORMAT_A2B10G10R10_UINT_PACK32};
-    case 0x3F: return (VkFmt){VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+    case 0x3F: return (VkFmt){r11g11b10_target()};
     case 0x40: return (VkFmt){VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
     case 0x41: case 0x42: return (VkFmt){VK_FORMAT_BC1_RGBA_UNORM_BLOCK};
     case 0x43: return (VkFmt){VK_FORMAT_BC2_UNORM_BLOCK};
@@ -1141,7 +1172,11 @@ static VkSampler make_sampler(const NvnSamplerDesc *d) {
         switch (d->wrap[i]) {
         case 0: case 7: modes[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; break;
         case 1: modes[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; break;
-        case 2: case 3: modes[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; break;
+        case 2: case 3:
+#ifdef __ANDROID__
+            if (!g_vk.mirror_clamp) { modes[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break; }  // (device.c CG_MIRROR)
+#endif
+            modes[i] = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE; break;
         case 4: case 5: modes[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; border = true; break;
         case 6: modes[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break;
         default: modes[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT;
