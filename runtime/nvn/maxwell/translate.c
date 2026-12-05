@@ -26,6 +26,7 @@ uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
 bool maxwell_gmem_bda;
 bool maxwell_no_int64;
+bool maxwell_no_subgroup;
 bool maxwell_gmem_miss_log;
 unsigned maxwell_gmem_miss_stages = ~0u;
 #define GMISS_ON(st) (maxwell_gmem_miss_log && (maxwell_gmem_miss_stages >> (st) & 1u))
@@ -35,6 +36,7 @@ bool maxwell_structured;
 bool maxwell_no_switch;
 bool maxwell_no_local_struct;
 bool maxwell_native_half;
+bool maxwell_old_adreno;  // (Adreno 5xx on Qualcomm's driver: exec.c xcfg_apply)
 bool maxwell_fast_minmax;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
@@ -1581,10 +1583,16 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                         sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? %s : ok ? %s : 0u;\n", d, fast, slow);
                     }
                 } else {
+                    // (Adreno 5xx, Qualcomm's driver: the miss logged once for the access, not in each word's select - 172 gmiss calls, each
+                    // an atomic, in the chain chomp's compute shader: its compiler's time, 2026-12-05)
+                    bool once = GMISS_ON(c->stage) && maxwell_old_adreno && d != RZ;
+                    if (once) sp(&c->body, "      if (ok && fw == 0xFFFFFFFFu) gmiss(ga);\n");
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) {
                             c->reg_used[d + k] = 1;
-                            if (GMISS_ON(c->stage))
+                            if (once)
+                                sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : 0u;\n", d + k, k);
+                            else if (GMISS_ON(c->stage))
                                 sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? gmiss(ga) : 0u;\n", d + k, k);
                             else
                                 sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? gmem_.w[uint(ga >> 2) + %du] : 0u;\n",
@@ -1712,6 +1720,18 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int pd = (int)bits(w, 48, 3);
         if (c->stage == STAGE_VERTEX) {
             set_reg(c, d, R(a));  // no SIMD-group functions in vertex functions: lane-local value
+        } else if (c->glsl && maxwell_no_subgroup) {
+            // (maxwell_no_subgroup, Vulkan 1.0) fragment: within the 2x2 quad through fine derivatives (qd_shfl: the
+            // target lane idx b, up lane - b, down lane + b, bfly lane ^ b; outside the quad the lane's own value);
+            // compute: lane-local, as vertex
+            if (c->stage == STAGE_FRAGMENT) {
+                const char *ra = R(a);
+                if (mode == 0) sprintf(t, "qd_shfl(%s, uint(%s))", ra, bv);
+                else if (mode == 1) sprintf(t, "qd_shfl(%s, qd_lane() - uint(%s))", ra, bv);
+                else if (mode == 2) sprintf(t, "qd_shfl(%s, qd_lane() + uint(%s))", ra, bv);
+                else sprintf(t, "qd_shfl(%s, qd_lane() ^ uint(%s))", ra, bv);
+                set_reg(c, d, t);
+            } else set_reg(c, d, R(a));
         } else if (c->glsl) {  // a quad xor (lane mask < 4) is the subgroup xor within the quad
             static const char *const fn[] = {"subgroupShuffle", "subgroupShuffleUp", "subgroupShuffleDown", "subgroupShuffleXor"};
             sprintf(t, "%s(%s, uint(%s))", fn[mode], R(a), bv);
@@ -1886,6 +1906,8 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
         if (maxwell_no_int64 && !strcmp(id, "ulong")) { fail(c, "unlowered 64-bit shader operation"); return; }
         for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
             if (!strcmp(id, map[i][0])) { rep = map[i][1]; break; }
+        if (maxwell_no_subgroup && !strcmp(id, "lane"))  // (no gl_SubgroupInvocationID: the pixel's place in its quad)
+            rep = c->stage == STAGE_FRAGMENT ? "qd_lane()" : "0u";
         sp(o, "%s", rep);
     }
 }
@@ -1894,10 +1916,30 @@ static const char glsl_int32_helpers[] =
     "uint shfr32(uint lo, uint hi, uint n) { n &= 31u; return n == 0u ? lo : (lo >> n) | (hi << (32u - n)); }\n"
     "uint shfl32(uint lo, uint hi, uint n) { n &= 31u; return n == 0u ? hi : (hi << n) | (lo >> (32u - n)); }\n";
 
-static const char glsl_prelude[] =
+// (not with maxwell_no_subgroup: Vulkan 1.0's SPIR-V 1.0 has no subgroup operations)
+static const char glsl_subgroup_ext[] =
     "#extension GL_KHR_shader_subgroup_basic : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle : require\n"
-    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
+    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n";
+
+// (maxwell_no_subgroup, fragment) SHFL within the 2x2 quad without subgroups: a quad neighbour's value through fine
+// derivatives (dFdxFine: right - left, dFdyFine: lower - upper, in framebuffer pixels), each 32-bit value as two
+// 16-bit halves in floats so every step is exact. qd_lane: the pixel's place in its quad, x in bit 0 and y in bit 1 (as
+// the Maxwell lane id's low bits). Derivatives need the quad's four invocations together, as the subgroup shuffle does.
+static const char glsl_quad_helpers[] =
+    "uint qd_lane() { return (uint(gl_FragCoord.x) & 1u) | ((uint(gl_FragCoord.y) & 1u) << 1u); }\n"
+    "float qd_x(float f, uint l) { float d = dFdxFine(f); return (l & 1u) != 0u ? f - d : f + d; }\n"
+    "float qd_y(float f, uint l) { float d = dFdyFine(f); return (l & 2u) != 0u ? f - d : f + d; }\n"
+    "uint qd_shfl(uint v, uint t) { uint l = qd_lane();"
+    " float lo = float(v & 0xFFFFu), hi = float(v >> 16u);"
+    " float lo1 = qd_x(lo, l), hi1 = qd_x(hi, l), lo2 = qd_y(lo, l), hi2 = qd_y(hi, l), lo3 = qd_y(lo1, l), hi3 = qd_y(hi1, l);"
+    " if (((l ^ t) & ~3u) != 0u) return v;"
+    " uint m = (l ^ t) & 3u;"
+    " float rl = m == 0u ? lo : (m == 1u ? lo1 : (m == 2u ? lo2 : lo3));"
+    " float rh = m == 0u ? hi : (m == 1u ? hi1 : (m == 2u ? hi2 : hi3));"
+    " return (uint(max(rh, 0.0) + 0.5) << 16u) | uint(max(rl, 0.0) + 0.5); }\n";
+
+static const char glsl_prelude[] =
     "#extension GL_EXT_texture_shadow_lod : require\n"
     "#define cbr(cb, off) cb[min((off) >> 4, uint(cb.length() - 1))][((off) >> 2) & 3u]\n"
     "uint as_u(float x) { return floatBitsToUint(x); }\n"
@@ -2105,6 +2147,8 @@ static const char *st_jump(SCtx *x, int t) {
         if (!cont && !brk) continue;
         if (l != x->nloops - 1) { x->fail = true; return NULL; }  // (out of two loops)
         if (brk && x->nsw && x->sw_loops[x->nsw - 1] > l) { x->fail = true; return NULL; }  // (break: the switch's)
+        // (maxwell_no_switch: a continue, the do / while's)
+        if (cont && maxwell_no_switch && x->nsw && x->sw_loops[x->nsw - 1] > l) { x->fail = true; return NULL; }
         return cont ? "continue;" : "break;";
     }
     return NULL;
@@ -2204,7 +2248,12 @@ static void st_range_alt(SCtx *x, int a, int end, int opened, int depth, int alt
 // none of them exits, as the state machine's default does.
 static int st_switch(SCtx *x, int k, int end, int depth) {
     const Ctx *c = x->c;
-    if (maxwell_no_switch) { x->fail = true; return -1; }  // (the whole shader keeps its state machine)
+    // Qualcomm (maxwell_no_switch): its compiler crashed on a GLSL switch, and the whole shader kept its state machine
+    // instead - the chain chomp's compute shader (Mabe Village) then took 24 s in vkCreateComputePipelines, 12.5 s
+    // structured (2026-12-05, Adreno 540). The table becomes a chain of ifs in a do / while (false): a case's break
+    // leaves it as it leaves the switch, and one running into the next sets bt to it
+    bool ifs = maxwell_no_switch && maxwell_old_adreno;
+    if (maxwell_no_switch && !ifs) { x->fail = true; return -1; }  // (the whole shader keeps its state machine)
     int bx = x->b[k].brx;
     uint64_t w = x->w[x->c->brx[bx].at];
     int ra = (int)bits(w, 8, 8), n = 0;
@@ -2235,7 +2284,8 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
     if (!n) { x->fail = true; return -1; }
     char r[8];
     if (ra == RZ) strcpy(r, "0u"); else snprintf(r, sizeof r, "r%d", ra);
-    sp(&x->out, "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  switch (bt) {\n",
+    sp(&x->out, ifs ? "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  do {\n"
+                    : "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  switch (bt) {\n",
        x->c->brx[bx].at * 8 + 8, r, (uint32_t)sbits(w, 20, 24));
     x->sw_loops[x->nsw++] = x->nloops;
     bool ex0 = x->exit_used;
@@ -2250,13 +2300,16 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
         // exit_now - and skipped the rest of the shader: an alpha test's discard, the outputs; and Qualcomm's compiler
         // crashed on that fall into default)
         if (q == n - 1) ends = true;
-        sp(&x->out, "  case %uu: {\n", x->b[tb[q]].s * 8);
+        sp(&x->out, ifs ? "  if (bt == %uu) {\n" : "  case %uu: {\n", x->b[tb[q]].s * 8);
         st_range_alt(x, tb[q], e, -1, depth + 1, ends ? stop : -1);
-        sp(&x->out, ends ? "  break; }\n" : "  }\n");
+        if (ends) sp(&x->out, "  break; }\n");
+        else if (ifs) sp(&x->out, "  bt = %uu; }\n", x->b[tb[q + 1]].s * 8);
+        else sp(&x->out, "  }\n");
     }
     x->nsw--;
     x->exit_used = true;
-    sp(&x->out, "  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
+    sp(&x->out, ifs ? "  exit_now = true;\n  } while (false);\n  if (exit_now) break;\n  }\n"
+                    : "  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
     (void)ex0;
     return J;
 }
@@ -2356,7 +2409,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
+    if (!maxwell_no_subgroup) sp(&s, "%s", glsl_subgroup_ext);
     sp(&s, "%s", glsl_prelude);
+    if (maxwell_no_subgroup && stage == STAGE_FRAGMENT) sp(&s, "%s", glsl_quad_helpers);
     if (maxwell_no_int64) sp(&s, "%s", glsl_int32_helpers);
     if (maxwell_native_half && stage != STAGE_VERTEX) {
         // (maxwell_native_half) halves by the GPU's own conversion outside vertex shaders: the bitwise h2f (kept for
@@ -2397,7 +2452,19 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
         sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
            c->uses_gmem_store ? "" : "readonly ");
-        if (maxwell_gmem_map_all)  // (Android's copy mode: the tables are sorted by address and grew with the ranges
+        if (maxwell_gmem_map_all && stage == STAGE_COMPUTE && maxwell_old_adreno) {
+            // (Adreno 5xx on Qualcomm's driver, compute: the search's loop, inlined at each access, made its compiler slow - the chain chomp's
+            // compute shader, 87 accesses: 52 s in vkCreateComputePipelines, the dog not drawn meanwhile (2026-12-05,
+            // Adreno 540). The same search unrolled, with selects: 30 s (37 s with branches, 43 s comparing every
+            // range's start at a constant index); without the last range found kept (gc_: state across the whole
+            // shader): 22 s. lo = the number of ranges starting at or below g, by descending powers of two)
+            sp(&s, "uint gfind(uint g) { uint o, n = gmap[%d].x, lo = 0u, t; ", GMAP_MAX);
+            int p2 = 1;
+            while (p2 * 2 <= GMAP_MAX) p2 *= 2;
+            for (; p2 > 0; p2 >>= 1)
+                sp(&s, "t = lo + %du; lo = t <= n && gmap[min(t - 1u, %du)].x <= g ? t : lo; ", p2, GMAP_MAX);
+            sp(&s, "uvec4 e = gmap[lo == 0u ? 0u : lo - 1u]; o = g - e.x; return lo == 0u || o >= e.y ? 0xFFFFFFFFu : e.z + (o >> 2); }\n");
+        } else if (maxwell_gmem_map_all)  // (Android's copy mode: the tables are sorted by address and grew with the ranges
                                    // learned from misses - a binary search: the lighting reads the light list in its
                                    // inner loop, every read through here)
             sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"  // (the entry last found: the next read nearly always hits it - the

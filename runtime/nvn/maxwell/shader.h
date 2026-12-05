@@ -108,6 +108,9 @@ extern bool maxwell_gmem_map_all;
 extern bool maxwell_gmem_bda;
 // Vulkan drivers without shaderInt64: preserve address/carry semantics using 32-bit words.
 extern bool maxwell_no_int64;
+// Vulkan 1.0 (Adreno 5xx's own driver): no subgroup operations. SHFL in fragment shaders works within the 2x2 quad
+// through fine derivatives (translate.c glsl_quad_helpers), elsewhere lane-local; the lane id is the quad position.
+extern bool maxwell_no_subgroup;
 // (diagnostics, Android copy mode) a mapped access outside the table records its heap offset at the end of the gfast_
 // buffer (the arena: exec.c) instead of reading the heap binding, which isn't there
 extern bool maxwell_gmem_miss_log;
@@ -133,6 +136,9 @@ extern bool maxwell_no_local_struct;
 // (GLSL) fragment and compute shaders convert halves with unpackHalf2x16 instead of the bitwise h2f (vertex shaders
 // keep it: NVIDIA ran math after unpacked halves in fp16, and depth passes disagreed). Set by the Android backend.
 extern bool maxwell_native_half;
+// Adreno 5xx on Qualcomm's own driver (exec.c): its compute shaders' global memory search unrolled, a jump table
+// structured as ifs (translate.c) - its compiler took 50 s on a compute shader otherwise
+extern bool maxwell_old_adreno;
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.
 extern bool maxwell_fast_minmax;

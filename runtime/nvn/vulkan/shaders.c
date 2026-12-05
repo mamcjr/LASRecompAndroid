@@ -120,7 +120,64 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
 // No spirv-opt by default: it rewrote the depth pre-pass and colour-pass vertex shaders differently enough that
 // their depths stopped matching (EQUAL test: black holes in foliage), and it was most of the compile time; the
 // driver optimises anyway. LARECOMP_VK_OPT=1 turns it back on (experiments).
+#ifdef __ANDROID__
+// Adreno 5xx's own driver (Snapdragon 835, 2019): a vector component picked by a computed index (cbr's
+// cb[i][(off >> 2) & 3u]) read component 0 whatever the index - the intro movie's texture coordinates, looked up in its
+// constant buffer, came out as (u, u): vertical stripes. There cbr picks the component with selects.
+// LARECOMP_VK_CBR_SELECT=1 / 0.
+bool vk_cbr_select(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern bool vk_is_adreno5xx(void);
+        const char *e = getenv("LARECOMP_VK_CBR_SELECT");
+        on = e ? atoi(e) != 0 : vk_is_adreno5xx();
+        if (on) LOG("[vk] constant buffer components picked by selects (dynamic vector indexing mishandled)\n");
+    }
+    return on;
+}
+
+// ---- Adreno 5xx rewrites of the translator's GLSL (vk_cbr_select): no indexing by a computed value
+typedef struct { char *p; size_t n, cap; } Sb;
+static void sb_put(Sb *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void sb_str(Sb *b, const char *s) { sb_put(b, s, strlen(s)); }
+static char *adreno5_rewrite(const char *src, int stage) {
+    (void)stage;
+    static const char cbr_dyn[] = "#define cbr(cb, off) cb[min((off) >> 4, uint(cb.length() - 1))][((off) >> 2) & 3u]";
+    static const char cbr_sel[] =
+        "uint cbsel_(uvec4 v, uint c) { return c == 0u ? v.x : (c == 1u ? v.y : (c == 2u ? v.z : v.w)); }\n"
+        "#define cbr(cb, off) cbsel_(cb[min((off) >> 4, uint(cb.length() - 1))], ((off) >> 2) & 3u)";
+    // The state machine's loop also tests exit_now: the driver went on round the loop after "exit_now = true; break;"
+    // (out of the switch) and "if (exit_now) break;" - every pixel ran its shader again until the guard (100000
+    // rounds: 400 ms a frame for one 320x180 pass, then a GPU hang once a longer shader did it)
+    static const char guard_txt[] = "guard < 100000u;";
+    if (!strstr(src, cbr_dyn) && !strstr(src, guard_txt)) return NULL;
+    Sb b = {0};
+    for (const char *q = src; *q;) {
+        if (!strncmp(q, cbr_dyn, sizeof cbr_dyn - 1)) { sb_str(&b, cbr_sel); q += sizeof cbr_dyn - 1; continue; }
+        if (!strncmp(q, guard_txt, sizeof guard_txt - 1)) { sb_str(&b, "guard < 100000u && !exit_now;"); q += sizeof guard_txt - 1; continue; }
+        sb_put(&b, q, 1); q++;
+    }
+    return b.p;
+}
+
+static uint32_t *glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);
+// (Adreno 5xx: vk_cbr_select) the GLSL rewritten for its driver before SPIR-V
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+    if (!vk_cbr_select()) return glsl_to_spirv(src, stage, name, nwords);
+    char *f = NULL;
+    char *a = adreno5_rewrite(f ? f : src, stage);
+    uint32_t *res = glsl_to_spirv(a ? a : f ? f : src, stage, name, nwords);
+    free(a);
+    free(f);
+    return res;
+}
+static uint32_t *glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+#else
+uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+#endif
     bool optimized = getenv("LARECOMP_VK_OPT") != NULL;
 #ifdef __ANDROID__
     uint64_t h = vk_shader_source_hash(src, stage, optimized);
@@ -135,11 +192,12 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
-#ifdef __ANDROID__  // (SPIR-V 1.6 for 1.3; 1.5 / 1.3 for a device below it, device.c COMPAT_EXT)
+#ifdef __ANDROID__  // (SPIR-V 1.6 for 1.3; 1.5 / 1.3 / 1.0 for a device below it, device.c COMPAT_EXT)
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,
                                            api >= VK_API_VERSION_1_3 ? shaderc_env_version_vulkan_1_3
                                            : api >= VK_API_VERSION_1_2 ? shaderc_env_version_vulkan_1_2
-                                                                            : shaderc_env_version_vulkan_1_1);
+                                           : api >= VK_API_VERSION_1_1 ? shaderc_env_version_vulkan_1_1
+                                                                       : shaderc_env_version_vulkan_1_0);
 #else
     shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
 #endif
