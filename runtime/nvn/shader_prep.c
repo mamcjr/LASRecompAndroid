@@ -518,16 +518,17 @@ static void report(void (*progress)(int done, int total), int records, int total
     progress(built, (int)expected + 1);
 }
 
-static bool prep_run_locked(const char *root, void (*progress)(int done, int total), const volatile int *cancel);
+static bool prep_run_locked(const char *root, void (*progress)(int done, int total), const volatile int *cancel, char only);
+static pthread_mutex_t prep_one = PTHREAD_MUTEX_INITIALIZER;  // (one run at a time: the index, the translator)
 bool shader_prep_run(const char *root, void (*progress)(int done, int total), const volatile int *cancel) {
-    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;  // (one run at a time: the index, the translator)
-    pthread_mutex_lock(&one);
-    bool ok = prep_run_locked(root, progress, cancel);
-    pthread_mutex_unlock(&one);
+    pthread_mutex_lock(&prep_one);
+    bool ok = prep_run_locked(root, progress, cancel, 0);
+    pthread_mutex_unlock(&prep_one);
     return ok;
 }
 
-static bool prep_run_locked(const char *root, void (*progress)(int done, int total), const volatile int *cancel) {
+// only: the records of that kind ('C': compute), 0: all
+static bool prep_run_locked(const char *root, void (*progress)(int done, int total), const volatile int *cancel, char only) {
     double t0 = ms_now();
     char *list = NULL;
     if (getenv("LARECOMP_SHADER_LIST")) {
@@ -591,7 +592,7 @@ static bool prep_run_locked(const char *root, void (*progress)(int done, int tot
         if (next) *next++ = 0;
         else next = line + strlen(line);
         ShaderRec r;
-        if (!shader_rec_parse(line, &r)) continue;
+        if (!shader_rec_parse(line, &r) || (only && r.kind != only)) continue;
         if (own && !getenv("LARECOMP_SHADER_LIST") && shader_seen_shipped(line)) continue;  // (prepared already)
         const IdxEnt *ev = idx_find(r.vs), *ef = r.kind == 'G' ? idx_find(r.fs) : NULL;
         ShaderBlob bv = {0}, bf = {0};
@@ -621,8 +622,30 @@ static bool prep_run_locked(const char *root, void (*progress)(int done, int tot
     return true;
 }
 
+// (renderer_prepare_compute_at_boot: a driver whose pipeline cache keeps no compute pipeline) the list's compute
+// shaders, in the background from the start: built before the game asks for them
+static void *prep_compute_thread(void *arg) {
+    char *root = arg;
+    pthread_mutex_lock(&prep_one);
+    prep_run_locked(root, NULL, NULL, 'C');
+    pthread_mutex_unlock(&prep_one);
+    free(root);
+    return NULL;
+}
+
 void shader_prep_boot(const char *romfs) {
     const char *e = getenv("LARECOMP_SHADER_PREP");
+    extern bool renderer_prepare_compute_at_boot(void);
+    if (!(e && *e && atoi(e) == 0) && (!e || (atoi(e) != 1 && atoi(e) != 2)) && romfs && renderer_prepare_compute_at_boot()) {
+        char *root = malloc(1100);
+        snprintf(root, 1100, "%s", romfs);
+        size_t l = strlen(root);
+        if (l >= 6 && !strcmp(root + l - 6, "/romfs")) root[l - 6] = 0;
+        pthread_t t;
+        if (pthread_create(&t, NULL, prep_compute_thread, root) == 0) pthread_detach(t);
+        else free(root);
+        return;
+    }
     if (!e || (atoi(e) != 1 && atoi(e) != 2) || !romfs) return;
     char tag[1024];
     renderer_prepare_tag(tag, sizeof tag);
