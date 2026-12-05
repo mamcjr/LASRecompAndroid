@@ -3794,8 +3794,15 @@ static uint64_t ga_ring(uint64_t size) {
 // the render thread)
 static void gres_sync(GaRes *e) {
     uint64_t pend = vk_pending_seq(), frame = renderer_present_count() + 1;
-    if (e->checked == frame) return;
-    e->checked = frame;
+    // LARECOMP_GRES_SYNC: 1 (default since 2026-11-29) once per submission; 0 once per frame (as before: the game
+    // rewrote the lights' data after a frame's first submission had synced it, and the next submissions' draws kept
+    // the stale copy - the phone room's lighting flickering every other frame since the first Vulkan 1.0 build);
+    // 2 at every use
+    static int every = -1;
+    if (every < 0) { const char *x = getenv("LARECOMP_GRES_SYNC"); every = x ? atoi(x) : 1; }
+    uint64_t key = every == 2 ? ++e->checked + 1 : every == 1 ? (pend | (1ull << 62)) : frame;
+    if (every != 2 && e->checked == key) return;
+    e->checked = key;
     const uint8_t *g = (const uint8_t *)(uintptr_t)(HEAP_BASE + e->lo);
     uint64_t len = e->hi - e->lo;
     VkCommandBuffer barrier_cb = VK_NULL_HANDLE;
@@ -4182,6 +4189,42 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
         int k = m++;
         while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }
         r[k] = (GcRange){lo, hi, false, true};
+    }
+    {   // No two entries may overlap: gfind's binary search takes the last entry starting at or below an address, and
+        // an overlapped one hides the rest of the range. A learned range over a storing range (the light clustering's
+        // compute: 41e2a500+45b00 learned over its bound 41e2a500+9000 and 41e3a500+1800) lost every read past the
+        // first piece - the lights read as zero every other frame, the phone room flickering (2026-11-29). Learned
+        // ranges are cut around the storing ones (whose write-back stays as bound); loads' entries are merged.
+        GcRange o[6 * 16 + GL_MAX];
+        int n = 0;
+        for (int i = 0; i < m; i++) if (r[i].store) o[n++] = r[i];
+        for (int i = 0; i < m; i++) {
+            if (r[i].store) continue;
+            GcRange piece[8]; int np = 1;
+            piece[0] = r[i];
+            for (int k = 0; k < m; k++) {
+                if (!r[k].store) continue;
+                for (int p = 0; p < np; p++) {
+                    GcRange q = piece[p];
+                    if (r[k].hi <= q.lo || q.hi <= r[k].lo) continue;
+                    piece[p] = piece[--np]; p--;
+                    if (q.lo < r[k].lo && np < 8) { GcRange a = q; a.hi = r[k].lo; piece[np++] = a; }
+                    if (r[k].hi < q.hi && np < 8) { GcRange b = q; b.lo = r[k].hi; piece[np++] = b; }
+                }
+            }
+            for (int p = 0; p < np && n < (int)(sizeof o / sizeof o[0]); p++) o[n++] = piece[p];
+        }
+        for (int i = 1; i < n; i++) { GcRange t = o[i]; int k = i; while (k > 0 && o[k - 1].lo > t.lo) { o[k] = o[k - 1]; k--; } o[k] = t; }
+        int w = 0;  // (overlapping or touching loads: one entry)
+        for (int i = 0; i < n; i++) {
+            if (w && !o[i].store && !o[w - 1].store && o[i].lo <= o[w - 1].hi) {
+                if (o[i].hi > o[w - 1].hi) o[w - 1].hi = o[i].hi;
+                o[w - 1].learned = o[w - 1].learned && o[i].learned;
+            } else o[w++] = o[i];
+        }
+        if (w > GMAP_MAX) w = GMAP_MAX;
+        memcpy(r, o, sizeof r[0] * w);
+        m = w;
     }
     uint64_t total = 0;
     for (int i = 0; i < m; i++) total += (r[i].hi - r[i].lo + 255) & ~255ull;
