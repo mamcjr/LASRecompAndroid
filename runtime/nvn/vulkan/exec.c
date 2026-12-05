@@ -1480,7 +1480,9 @@ static void begin_pass(void) {
             // GPU time and stayed at 30 even indoors; a whole frame at once, it chose 60 there)
             extern bool vk_driver_is_qualcomm(void);
             const char *e = getenv("LARECOMP_VK_CHUNK_US");
-            chunk = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 2000;
+            // (Adreno 5xx, Vulkan 1.1, timeline emulated: a frame at once left the GPU idle while the render thread
+            // translated - CPU then GPU in series, 20 fps on the intro; in chunks they overlap: 26-30 fps)
+            chunk = e ? atol(e) : vk_driver_is_qualcomm() && !old_adreno() ? 0 : 2000;
         }
         if (chunk > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
             renderer_submit();
