@@ -27,6 +27,8 @@ void vk_device_fault_report(void);
 #ifdef __ANDROID__
 void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools / system) into volk
 void vk_wait_ready(void);    // device.c: until the device exists (the window's thread makes it)
+// device.c: the driver's VkPhysicalDeviceDriverProperties, or what is known without it (Vulkan 1.0 drivers)
+void vk_driver_properties(VkPhysicalDeviceDriverProperties *d);
 #endif
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
     FATAL("%s failed: %d (%s:%d)\n", #x, r_, __FILE__, __LINE__); } } while (0)
@@ -58,7 +60,12 @@ typedef struct {
     uint64_t placed_align;
     bool bda;                     // bufferDeviceAddress on: the placed heap can be reached by pointer (exec.c gmem_bda)
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
-    uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.1 / 1.2 with extensions (device.c)
+    uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.0 / 1.1 / 1.2 with extensions (device.c)
+    bool no_subgroup;             // the vertex / fragment stages lack subgroup shuffles (Adreno 5xx on 1.1): exec.c XCfg
+    bool tl_emul;                 // no timeline semaphores (Vulkan 1.0 drivers, Adreno 5xx): g_vk.timeline is emulated
+                                  // with one fence per submission (device.c tl_*); submissions go through sync1_submit
+    bool mirror_clamp;            // samplerMirrorClampToEdge; without it MIRRORED_REPEAT (textures.c)
+    bool driver_props;            // VkPhysicalDeviceDriverProperties can be queried (1.2, or VK_KHR_driver_properties)
 #endif
     // window
     VkSurfaceKHR surface;

@@ -108,6 +108,9 @@ extern bool maxwell_gmem_map_all;
 extern bool maxwell_gmem_bda;
 // Vulkan drivers without shaderInt64: preserve address/carry semantics using 32-bit words.
 extern bool maxwell_no_int64;
+// Vulkan 1.0 (Adreno 5xx's own driver): no subgroup operations. SHFL in fragment shaders works within the 2x2 quad
+// through fine derivatives (translate.c glsl_quad_helpers), elsewhere lane-local; the lane id is the quad position.
+extern bool maxwell_no_subgroup;
 // (diagnostics, Android copy mode) a mapped access outside the table records its heap offset at the end of the gfast_
 // buffer (the arena: exec.c) instead of reading the heap binding, which isn't there
 extern bool maxwell_gmem_miss_log;
