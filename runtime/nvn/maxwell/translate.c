@@ -26,6 +26,7 @@ uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
 bool maxwell_gmem_bda;
 bool maxwell_no_int64;
+bool maxwell_no_subgroup;
 bool maxwell_gmem_miss_log;
 unsigned maxwell_gmem_miss_stages = ~0u;
 #define GMISS_ON(st) (maxwell_gmem_miss_log && (maxwell_gmem_miss_stages >> (st) & 1u))
@@ -1712,6 +1713,18 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         int pd = (int)bits(w, 48, 3);
         if (c->stage == STAGE_VERTEX) {
             set_reg(c, d, R(a));  // no SIMD-group functions in vertex functions: lane-local value
+        } else if (c->glsl && maxwell_no_subgroup) {
+            // (maxwell_no_subgroup, Vulkan 1.0) fragment: within the 2x2 quad through fine derivatives (qd_shfl: the
+            // target lane idx b, up lane - b, down lane + b, bfly lane ^ b; outside the quad the lane's own value);
+            // compute: lane-local, as vertex
+            if (c->stage == STAGE_FRAGMENT) {
+                const char *ra = R(a);
+                if (mode == 0) sprintf(t, "qd_shfl(%s, uint(%s))", ra, bv);
+                else if (mode == 1) sprintf(t, "qd_shfl(%s, qd_lane() - uint(%s))", ra, bv);
+                else if (mode == 2) sprintf(t, "qd_shfl(%s, qd_lane() + uint(%s))", ra, bv);
+                else sprintf(t, "qd_shfl(%s, qd_lane() ^ uint(%s))", ra, bv);
+                set_reg(c, d, t);
+            } else set_reg(c, d, R(a));
         } else if (c->glsl) {  // a quad xor (lane mask < 4) is the subgroup xor within the quad
             static const char *const fn[] = {"subgroupShuffle", "subgroupShuffleUp", "subgroupShuffleDown", "subgroupShuffleXor"};
             sprintf(t, "%s(%s, uint(%s))", fn[mode], R(a), bv);
@@ -1886,6 +1899,8 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
         if (maxwell_no_int64 && !strcmp(id, "ulong")) { fail(c, "unlowered 64-bit shader operation"); return; }
         for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
             if (!strcmp(id, map[i][0])) { rep = map[i][1]; break; }
+        if (maxwell_no_subgroup && !strcmp(id, "lane"))  // (no gl_SubgroupInvocationID: the pixel's place in its quad)
+            rep = c->stage == STAGE_FRAGMENT ? "qd_lane()" : "0u";
         sp(o, "%s", rep);
     }
 }
@@ -1894,10 +1909,30 @@ static const char glsl_int32_helpers[] =
     "uint shfr32(uint lo, uint hi, uint n) { n &= 31u; return n == 0u ? lo : (lo >> n) | (hi << (32u - n)); }\n"
     "uint shfl32(uint lo, uint hi, uint n) { n &= 31u; return n == 0u ? hi : (hi << n) | (lo >> (32u - n)); }\n";
 
-static const char glsl_prelude[] =
+// (not with maxwell_no_subgroup: Vulkan 1.0's SPIR-V 1.0 has no subgroup operations)
+static const char glsl_subgroup_ext[] =
     "#extension GL_KHR_shader_subgroup_basic : require\n"
     "#extension GL_KHR_shader_subgroup_shuffle : require\n"
-    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
+    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n";
+
+// (maxwell_no_subgroup, fragment) SHFL within the 2x2 quad without subgroups: a quad neighbour's value through fine
+// derivatives (dFdxFine: right - left, dFdyFine: lower - upper, in framebuffer pixels), each 32-bit value as two
+// 16-bit halves in floats so every step is exact. qd_lane: the pixel's place in its quad, x in bit 0 and y in bit 1 (as
+// the Maxwell lane id's low bits). Derivatives need the quad's four invocations together, as the subgroup shuffle does.
+static const char glsl_quad_helpers[] =
+    "uint qd_lane() { return (uint(gl_FragCoord.x) & 1u) | ((uint(gl_FragCoord.y) & 1u) << 1u); }\n"
+    "float qd_x(float f, uint l) { float d = dFdxFine(f); return (l & 1u) != 0u ? f - d : f + d; }\n"
+    "float qd_y(float f, uint l) { float d = dFdyFine(f); return (l & 2u) != 0u ? f - d : f + d; }\n"
+    "uint qd_shfl(uint v, uint t) { uint l = qd_lane();"
+    " float lo = float(v & 0xFFFFu), hi = float(v >> 16u);"
+    " float lo1 = qd_x(lo, l), hi1 = qd_x(hi, l), lo2 = qd_y(lo, l), hi2 = qd_y(hi, l), lo3 = qd_y(lo1, l), hi3 = qd_y(hi1, l);"
+    " if (((l ^ t) & ~3u) != 0u) return v;"
+    " uint m = (l ^ t) & 3u;"
+    " float rl = m == 0u ? lo : (m == 1u ? lo1 : (m == 2u ? lo2 : lo3));"
+    " float rh = m == 0u ? hi : (m == 1u ? hi1 : (m == 2u ? hi2 : hi3));"
+    " return (uint(max(rh, 0.0) + 0.5) << 16u) | uint(max(rl, 0.0) + 0.5); }\n";
+
+static const char glsl_prelude[] =
     "#extension GL_EXT_texture_shadow_lod : require\n"
     "#define cbr(cb, off) cb[min((off) >> 4, uint(cb.length() - 1))][((off) >> 2) & 3u]\n"
     "uint as_u(float x) { return floatBitsToUint(x); }\n"
@@ -2356,7 +2391,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (!maxwell_no_int64) sp(&s, "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n");
     if (info->uses_gmem && maxwell_gmem_bda)
         sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n");
+    if (!maxwell_no_subgroup) sp(&s, "%s", glsl_subgroup_ext);
     sp(&s, "%s", glsl_prelude);
+    if (maxwell_no_subgroup && stage == STAGE_FRAGMENT) sp(&s, "%s", glsl_quad_helpers);
     if (maxwell_no_int64) sp(&s, "%s", glsl_int32_helpers);
     if (maxwell_native_half && stage != STAGE_VERTEX) {
         // (maxwell_native_half) halves by the GPU's own conversion outside vertex shaders: the bitwise h2f (kept for
