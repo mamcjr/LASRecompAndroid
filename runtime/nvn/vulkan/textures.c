@@ -23,6 +23,7 @@ static VkFormat depth24_stencil8(void) {
     static VkFormat f;
     if (!f) {
         const char *e = getenv("LARECOMP_VK_D24");
+#ifdef __ANDROID__
         bool no24 = e && !atoi(e);
         VkFormatProperties p24, p32;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D24_UNORM_S8_UINT, &p24);
@@ -43,10 +44,21 @@ static VkFormat depth24_stencil8(void) {
         LOG("[vk] depth24 stencil8: %s (features D24S8 %#x, D32S8 %#x)%s\n",
             f == VK_FORMAT_D24_UNORM_S8_UINT ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT", (unsigned)f24, (unsigned)f32,
             (ff & want) == want ? "" : (ff & need) == need ? ": no depth blits" : ": not usable as a depth target");
+#else
+        VkFormatProperties p;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D24_UNORM_S8_UINT, &p);
+        VkFormatFeatureFlags want = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                    VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        bool ok = (p.optimalTilingFeatures & want) == want && !(e && !atoi(e));
+        f = ok ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
+        LOG("[vk] depth24 stencil8: %s\n", ok ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT");
+#endif
     }
     return f;
 }
 
+#ifdef __ANDROID__
 // R11G11B10F (NVN 0x3F, the game's HDR scene targets) as itself where the GPU renders and blends into it; else
 // RGBA16F, which holds every value of it (Adreno 540: B10G11R11_UFLOAT is no colour attachment - every draw into the
 // scene targets was dropped, a black picture). LARECOMP_VK_R11G11B10=0: RGBA16F anyway.
@@ -65,6 +77,7 @@ static VkFormat r11g11b10_target(void) {
     }
     return f;
 }
+#endif
 
 static VkFmt fmt_of(uint32_t f) {
     switch (f) {
@@ -119,7 +132,11 @@ static VkFmt fmt_of(uint32_t f) {
     case 0x3C: return (VkFmt){VK_FORMAT_R5G6B5_UNORM_PACK16};
     case 0x3D: return (VkFmt){VK_FORMAT_A2B10G10R10_UNORM_PACK32};
     case 0x3E: return (VkFmt){VK_FORMAT_A2B10G10R10_UINT_PACK32};
+#ifdef __ANDROID__
     case 0x3F: return (VkFmt){r11g11b10_target()};
+#else
+    case 0x3F: return (VkFmt){VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+#endif
     case 0x40: return (VkFmt){VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
     case 0x41: case 0x42: return (VkFmt){VK_FORMAT_BC1_RGBA_UNORM_BLOCK};
     case 0x43: return (VkFmt){VK_FORMAT_BC2_UNORM_BLOCK};

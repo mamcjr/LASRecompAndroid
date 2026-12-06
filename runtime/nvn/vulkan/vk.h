@@ -61,7 +61,7 @@ typedef struct {
     bool bda;                     // bufferDeviceAddress on: the placed heap can be reached by pointer (exec.c gmem_bda)
     bool exec_stats;              // (Android, LARECOMP_SHADER_STATS=1) the compiler's statistics of each pipeline, logged
     uint32_t api;                 // the device's Vulkan version as used: 1.3, or 1.0 / 1.1 / 1.2 with extensions (device.c)
-    bool no_subgroup;             // the vertex / fragment stages lack subgroup shuffles (Adreno 5xx on 1.1): exec.c XCfg
+    bool no_subgroup;             // the fragment stage lacks subgroup shuffles (Adreno 5xx on 1.1): exec.c XCfg
     bool tl_emul;                 // no timeline semaphores (Vulkan 1.0 drivers, Adreno 5xx): g_vk.timeline is emulated
                                   // with one fence per submission (device.c tl_*); submissions go through sync1_submit
     bool mirror_clamp;            // samplerMirrorClampToEdge; without it MIRRORED_REPEAT (textures.c)

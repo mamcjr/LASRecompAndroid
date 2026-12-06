@@ -5707,9 +5707,13 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
+#ifdef __ANDROID__
     // (R11G11B10F held as RGBA16F, as copy_texture_to_buffer: each packed texel widened to four halves, alpha 1)
     bool r11 = b->format == VK_FORMAT_R16G16B16A16_SFLOAT && t->format == 0x3F && fi->bpb == 4 && fi->bw == 1 && fi->bh == 1;
     uint32_t out_bpb = r11 ? 8 : fi->bpb == 3 ? 4 : fi->bpb;
+#else
+    uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
+#endif
     uint32_t nz = (uint32_t)rg[5];
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -5719,6 +5723,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
         for (uint32_t y = 0; y < hb; y++) {
             const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
             uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
+#ifdef __ANDROID__
             if (r11) {
                 for (uint32_t x = 0; x < wb; x++) {
                     uint32_t v;
@@ -5726,7 +5731,9 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
                     uint16_t hv[4] = {(uint16_t)((v & 0x7FF) << 4), (uint16_t)(((v >> 11) & 0x7FF) << 4), (uint16_t)(((v >> 22) & 0x3FF) << 5), 0x3C00};
                     memcpy(dr + x * 8, hv, 8);
                 }
-            } else if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
+            } else
+#endif
+            if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
             else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
         }
     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
@@ -5772,6 +5779,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
     uint64_t total = img * nz;
+#ifdef __ANDROID__
     // R11G11B10F texture held as RGBA16F (textures.c r11g11b10_target: Adreno 5xx, no B10G11R11 colour attachment): its
     // 8-byte texels read back as they are, then packed into the 4 the game expects - copied straight into the game's
     // 4-byte layout they were garbage (the save files' thumbnails half noise, 2026-11-29)
@@ -5810,6 +5818,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
         if (small_mem) vmaDestroyImage(g_vk.vma, srcimg, small_mem);
         return;
     }
+#endif
     VkSpan out = vk_readback(total);
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
@@ -5898,6 +5907,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     // scaled / converting copy: the game builds its depth pyramid this way (nearest), colour copies filter if asked
     bool depth = (sa | da) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     if (depth && s->format != d->format) return;
+#ifdef __ANDROID__
     if (depth) {  // (Adreno 540: D24S8 without blits - a blit there is invalid, and the depth pyramid is left as it was)
         static int blit_ok = -1;
         static VkFormat blit_fmt;
@@ -5910,12 +5920,11 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
             if (!blit_ok) LOG("[vk] depth format %d has no blits: scaled depth copies drawn\n", s->format);
         }
         if (!blit_ok) {
-#ifdef __ANDROID__
             ds_scaled_copy(s, d, slv, sly, dlv, dly, sx0, sy0, sw, sh, dx0, dy0, dw, dh);
-#endif
             return;
         }
     }
+#endif
     VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, sly, 1},
                       .srcOffsets = {{sx0, sy0, 0}, {sx0 + sw, sy0 + sh, 1}},
                       .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, dly, 1},

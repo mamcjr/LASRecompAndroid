@@ -801,7 +801,9 @@ static void create_device(void) {
             (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20),
             (unsigned long long)g_vk.props.limits.minStorageBufferOffsetAlignment, types);
     }
-    {   // subgroups: the translator's SHFL / lane use them in vertex and fragment shaders (maxwell_no_subgroup without)
+    {   // subgroups: the translator's SHFL / lane use them in fragment shaders (vertex shaders never shuffle); without
+        // them in that stage, maxwell_no_subgroup (Adreno 540 on Qualcomm's driver: compute only). Drivers whose
+        // subgroups lack only the vertex stage (some Qualcomm, PowerVR, Mali) keep them, and their shader cache.
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkShaderStageFlags st = 0;
         VkSubgroupFeatureFlags ops = 0;
@@ -810,7 +812,7 @@ static void create_device(void) {
             vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
             st = sg.supportedStages, ops = sg.supportedOperations;
         }
-        VkShaderStageFlags need_st = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkShaderStageFlags need_st = VK_SHADER_STAGE_FRAGMENT_BIT;
         VkSubgroupFeatureFlags need_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
                                           VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
         g_vk.no_subgroup = (st & need_st) != need_st || (ops & need_ops) != need_ops;

@@ -8,9 +8,13 @@ root = Path(__file__).resolve().parents[1]
 out = root / 'build' / 'vulkan-compat-tests'
 out.mkdir(parents=True, exist_ok=True)
 bin_dir = Path(sys.argv[1])
-features = [  # (timelineSemaphore, samplerMirrorClampToEdge, scalarBlockLayout: optional, device.c / device_compat.h)
+features = [
+    ('v12', 'timelineSemaphore'),
+    ('v12', 'samplerMirrorClampToEdge'),
+    ('v12', 'scalarBlockLayout'),
     ('v13', 'maintenance4'),
 ]
+android_optional = {'timelineSemaphore', 'samplerMirrorClampToEdge', 'scalarBlockLayout'}  # (device_compat.h: Android)
 source = '''
 #include "device_compat.h"
 void *memset(void *p, int c, __SIZE_TYPE__ n) {
@@ -33,16 +37,20 @@ source += '''
     // Optional 8-bit, 16-bit storage (v11: the Adreno 610 under Turnip), dynamic rendering, synchronization2,
     // demote and terminate (v13: other ways, device.c) and int64 flags are absent: do not reject this at preflight.
     if (vk_missing_backend_feature(&v11, &v12, &v13)) return 1;
-    // A Vulkan 1.0 driver (Adreno 540): no timeline semaphores, mirror clamp or scalar layout - accepted.
+#ifdef __ANDROID__
+    // A Vulkan 1.0 driver (Adreno 540): no timeline semaphores, mirror clamp or scalar layout - accepted on Android.
     v12.timelineSemaphore = v12.samplerMirrorClampToEdge = v12.scalarBlockLayout = VK_FALSE;
     if (vk_missing_backend_feature(&v11, &v12, &v13)) return 10;
+    v12.timelineSemaphore = v12.samplerMirrorClampToEdge = v12.scalarBlockLayout = VK_TRUE;
+#endif
 '''
 for index, (group, field) in enumerate(features, 2):
-    source += f'''
+    check = f'''
     {group}.{field} = VK_FALSE;
     if (!equal(vk_missing_backend_feature(&v11, &v12, &v13), "{field}")) return {index};
     {group}.{field} = VK_TRUE;
 '''
+    source += f'#ifndef __ANDROID__{check}#endif\n' if field in android_optional else check
 source += '''
     // Extension presence alone must not permit the formatless custom-border path.
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {0};
@@ -71,17 +79,20 @@ source += '''
 }
 '''
 (out / 'test.c').write_text(source)
-subprocess.run([str(bin_dir / 'clang.exe'), '--target=wasm32', '-ffreestanding', '-O2', '-nostdlib',
-                '-I', str(root / 'runtime/nvn/vulkan'), '-I', str(root / 'android/deps/out/include'),
-                '-c', str(out / 'test.c'), '-o', str(out / 'test.o')], check=True)
-subprocess.run([str(bin_dir / 'ld.lld.exe'), '-flavor', 'wasm', '--no-entry', '--export=check',
-                str(out / 'test.o'), '-o', str(out / 'test.wasm')], check=True)
 (out / 'run.cjs').write_text('''
 const fs = require('fs');
 WebAssembly.instantiate(fs.readFileSync(process.argv[2])).then(({instance}) => {
   const code = instance.exports.check();
-  if (code) throw new Error(`Vulkan preflight check ${code} failed`);
-  console.log('16 Vulkan compatibility checks passed (production C)');
+  if (code) throw new Error(`Vulkan preflight check ${code} failed (${process.argv[3]})`);
+  console.log(`${process.argv[4]} Vulkan compatibility checks passed (production C, ${process.argv[3]})`);
 }).catch(e => {console.error(e); process.exit(1);});
 ''')
-subprocess.run(['node', str(out / 'run.cjs'), str(out / 'test.wasm')], check=True)
+# desktop: the three Vulkan 1.2 features required; Android: optional there (Vulkan 1.0 drivers)
+for name, defines, count in (('desktop', [], 16), ('Android', ['-D__ANDROID__'], 14)):
+    obj, wasm = out / f'test-{name}.o', out / f'test-{name}.wasm'
+    subprocess.run([str(bin_dir / 'clang.exe'), '--target=wasm32', '-ffreestanding', '-O2', '-nostdlib', *defines,
+                    '-I', str(root / 'runtime/nvn/vulkan'), '-I', str(root / 'android/deps/out/include'),
+                    '-c', str(out / 'test.c'), '-o', str(obj)], check=True)
+    subprocess.run([str(bin_dir / 'ld.lld.exe'), '-flavor', 'wasm', '--no-entry', '--export=check',
+                    str(obj), '-o', str(wasm)], check=True)
+    subprocess.run(['node', str(out / 'run.cjs'), str(wasm), name, str(count)], check=True)
