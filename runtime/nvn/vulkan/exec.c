@@ -2979,7 +2979,13 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         if (!alias_valid(a)) { alias_drop(i); continue; }
         if (a->dst != t) continue;
         // (LARECOMP_VK_COPY_OPT=2: all aspects even then - for comparing the stencil-only copy's cost)
-        alias_copy(a, ((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full), why);
+        {   // LARECOMP_VK_NO_STENCIL_COPY (Adreno 5xx: old_adreno; =1 / 0 elsewhere / there - changes nothing only if the copied stencil is never read): the
+            // stencil-only remainder not copied (1280x720: 0.36 ms on the Field)
+            static int nsc = -1;
+            if (nsc < 0) { const char *e = getenv("LARECOMP_VK_NO_STENCIL_COPY"); nsc = e ? atoi(e) != 0 : old_adreno(); }
+            VkImageAspectFlags rest = ((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full);
+            if (!(nsc && rest == VK_IMAGE_ASPECT_STENCIL_BIT)) alias_copy(a, rest, why);
+        }
         alias_drop(i);
     }
     NvnTexture *heir = NULL;  // t overwritten whole: one destination can take its image instead of a copy (depth only)
