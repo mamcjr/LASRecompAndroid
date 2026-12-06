@@ -1347,6 +1347,28 @@ static inline bool ss_need(uint32_t bit, bool same) {
     return true;
 }
 
+// A pass is opened on the GPU at its first draw (pass_commit), not when the targets are set (begin_pass): a full-size
+// clear before that becomes the attachment's load operation (CLEAR: a tiler doesn't read the target back from memory
+// to clear it - the 2048x2048 shadow map, the cleared colour targets), and a pass with nothing in it is not opened at
+// all. Adreno 5xx (old_adreno); LARECOMP_VK_LAZY_PASS=1 / 0 elsewhere / there.
+static struct {
+    bool on;  // a pass is waiting for its first draw
+    VkRenderingAttachmentInfo ca[8], da, sa;
+    VkRenderingInfo ri;
+    bool cleared;  // a clear became a load operation: the pass must run even with no draw
+} pend;
+static int lazy_pass = -1;
+static RtState pass_rt;  // (the targets the open pass was begun with: st.rt may already be the next pass's)
+static void pass_commit(void) {
+    if (!pend.on) return;
+    pend.on = false;
+    pend.ri.pColorAttachments = pend.ca;
+    if (pend.ri.pDepthAttachment) pend.ri.pDepthAttachment = &pend.da;
+    if (pend.ri.pStencilAttachment) pend.ri.pStencilAttachment = &pend.sa;
+    vk_begin_rendering(vk_cmd(), &pend.ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                       (VkSampleCountFlagBits)pass_samples);
+    stat_passes++;
+}
 static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
@@ -1446,6 +1468,12 @@ static bool ds_scaled_copy(TexBackend *s, TexBackend *d, uint32_t slv, uint32_t 
 
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
+    if (pend.on && !pend.cleared) {  // (nothing drawn or cleared: no pass)
+        pend.on = false;
+        in_pass = false;
+        return;
+    }
+    pass_commit();
     if (prof && line < 4096) prof_end_line[line]++;
     vk_end_rendering(vk_cmd());
     in_pass = false;
@@ -1556,12 +1584,20 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
-    vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
-                       (VkSampleCountFlagBits)pass_samples);
+    if (lazy_pass < 0) { const char *e = getenv("LARECOMP_VK_LAZY_PASS"); lazy_pass = e ? atoi(e) != 0 : old_adreno(); }
+    if (lazy_pass) {
+        memcpy(pend.ca, ca, sizeof ca);
+        pend.da = da; pend.sa = sa; pend.ri = ri;
+        pend.on = true; pend.cleared = false;
+        pass_rt = st.rt;
+    } else {
+        vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                           (VkSampleCountFlagBits)pass_samples);
+        stat_passes++;
+    }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
-    stat_passes++;
 }
 
 static void pass_size(int *w, int *h) {
@@ -1734,6 +1770,26 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+    if (simple && pend.on && !rect.offset.x && !rect.offset.y && rect.extent.width == pend.ri.renderArea.extent.width &&
+        rect.extent.height == pend.ri.renderArea.extent.height) {  // (before the first draw: the load operation)
+        if (index >= 0 && pend.ca[index].imageView) {
+            pend.ca[index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(pend.ca[index].clearValue.color.float32, color, 16);
+            pend.cleared = true;
+        }
+        if (depth && pend.ri.pDepthAttachment) {
+            pend.da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pend.da.clearValue.depthStencil.depth = dval;
+            pend.cleared = true;
+        }
+        if (stencil && pend.ri.pStencilAttachment) {
+            pend.sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pend.sa.clearValue.depthStencil.stencil = sval;
+            pend.cleared = true;
+        }
+        return;
+    }
+    pass_commit();
     if (simple) {
         VkClearAttachment a[2];
         uint32_t n = 0;
@@ -5259,6 +5315,7 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+    pass_commit();
     VkCommandBuffer cb = vk_cmd();
 
     uint32_t mode = (uint32_t)r->x[0];
