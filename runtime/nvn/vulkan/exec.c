@@ -4037,6 +4037,56 @@ static int gcopy_ranges(unsigned stage_mask, bool store, GcRange *r) {
     return m;
 }
 
+// No two entries of the table may overlap: the shaders' lookup (gfind) takes one entry per address, and an entry
+// overlapping another hides the rest of it. A learned range laid over the ranges a dispatch stores to (the light
+// clustering's compute: 41e2a500+12000 learned over its bound 41e2a500+9000 and 41e3a500+1800) lost every read past
+// the first piece: the lights read as zero in most frames, the lighting of houses and dungeons flickering (issue #2;
+// on a Mali-G68 the Tail Cave entrance's light was lit in 5 of 20 screenshots, 20 of 20 with this). Loads are cut
+// around the storing ranges (whose write-back stays as bound) and overlapping or touching loads become one entry.
+// Found by ES-Six (pull request #27, a OnePlus 5 in copy mode). Anything that doesn't fit: the ranges as they were.
+static int gcopy_no_overlap(GcRange *r, int m) {
+    GcRange o[6 * 16];  // (r's room, gcopy_prepare)
+    int n = 0;
+    for (int i = 0; i < m; i++) if (r[i].store) o[n++] = r[i];
+    for (int i = 0; i < m; i++) {
+        if (r[i].store) continue;
+        GcRange piece[8];
+        int np = 1;
+        piece[0] = r[i];
+        for (int k = 0; k < m; k++) {
+            if (!r[k].store) continue;
+            for (int p = 0; p < np; p++) {
+                GcRange q = piece[p];
+                if (r[k].hi <= q.lo || q.hi <= r[k].lo) continue;
+                if (np >= 8) return m;
+                piece[p--] = piece[--np];
+                if (q.lo < r[k].lo) { GcRange a = q; a.hi = r[k].lo; piece[np++] = a; }
+                if (r[k].hi < q.hi) { GcRange b = q; b.lo = r[k].hi; piece[np++] = b; }
+            }
+        }
+        for (int p = 0; p < np; p++) {
+            if (n == (int)(sizeof o / sizeof o[0])) return m;
+            o[n++] = piece[p];
+        }
+    }
+    for (int i = 1; i < n; i++) {
+        GcRange t = o[i];
+        int k = i;
+        while (k > 0 && o[k - 1].lo > t.lo) { o[k] = o[k - 1]; k--; }
+        o[k] = t;
+    }
+    int w = 0;
+    for (int i = 0; i < n; i++) {
+        if (w && !o[i].store && !o[w - 1].store && o[i].lo <= o[w - 1].hi) {
+            if (o[i].hi > o[w - 1].hi) o[w - 1].hi = o[i].hi;
+            o[w - 1].learned = o[w - 1].learned && o[i].learned;
+        } else o[w++] = o[i];
+    }
+    if (w > GMAP_MAX) return m;
+    memcpy(r, o, sizeof r[0] * w);
+    return w;
+}
+
 static void gcopy_prepare(unsigned stage_mask, bool store) {
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
@@ -4061,6 +4111,7 @@ static void gcopy_prepare(unsigned stage_mask, bool store) {
         while (k > 0 && r[k - 1].lo > lo) { r[k] = r[k - 1]; k--; }
         r[k] = (GcRange){lo, hi, false, true};
     }
+    m = gcopy_no_overlap(r, m);
     uint64_t total = 0;
     for (int i = 0; i < m; i++) total += (r[i].hi - r[i].lo + 255) & ~255ull;
     {   // LARECOMP_LOG_GCOPY=n: every copy of one frame in n (which stages, storing or not, the ranges) - diagnostics
