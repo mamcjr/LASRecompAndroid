@@ -1362,6 +1362,11 @@ static struct {
 } pend;
 static int lazy_pass = -1;
 static RtState pass_rt;  // (the targets the open pass was begun with: st.rt may already be the next pass's)
+static int lso_mask(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("LARECOMP_VK_LSO"); m = e ? atoi(e) : old_adreno() ? 231 : 0; }  // (default 1 + 2 + 4 + 32 + 64 + 128: GPU 37.0 -> ~34.5 ms with DEFER_CLEARS, 2026-11-29)
+    return m;
+}
 static void pass_commit(void) {
     if (!pend.on) return;
     pend.on = false;
@@ -1765,6 +1770,27 @@ static void begin_pass(void) {
             }
         }
     }
+#ifdef __ANDROID__
+    {   // LARECOMP_VK_LSO=<mask> (tests, 2026-11-29): load / store operations a pass doesn't need (tiler: each load reads
+        // the whole target into tile memory, each store writes it back). 1: shadow maps (depth-only 2048x2048) don't
+        // load their stencil; 2: nor store it; 4: the 1920x1080 colour + depth pass (interface) doesn't store its depth /
+        // stencil; 8: passes with colour and depth of 1000-1919 wide (lit pass) don't store their stencil; 64: the interface pass
+        // doesn't load its stencil; 128: its stencil cleared with its depth (clear value 0)
+        int m = lso_mask();
+        NvnTexture *z = st.rt.depth;
+        if (m && z) {
+            bool shadow = !pass_ncolor && z->width == 2048 && z->height == 2048;
+            bool ui = pass_ncolor == 1 && st.rt.color[0] && st.rt.color[0]->width == 1920 && z->width == 1920;
+            bool lit = pass_ncolor >= 1 && z->width >= 1000 && z->width < 1920;
+            if ((m & 1) && shadow && has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            if ((m & 2) && shadow && has_s) sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            if ((m & 4) && ui) { if (has_d) da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; if (has_s) sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
+            if ((m & 8) && lit && has_s) sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            if ((m & 64) && ui && has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // (its draws: no stencil test)
+            if ((m & 128) && ui && has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && has_s) sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;  // (both cleared: one fast clear)
+        }
+    }
+#endif
     if (!w) { pass_sx = pass_sy = 1; minw = minh = 16; }
     pass_w = minw; pass_h = minh;
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
@@ -5517,6 +5543,22 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
+    // (LARECOMP_VK_LSO bit 32) a pass whose first draw covers its one colour target whole and opaque (a full-screen
+    // quad: 1280 wide or more - the small ones (176x99...) gave a black rectangle and a flickering band, 2026-11-29 -;
+    // 6 vertices or fewer, one instance, no blending, all channels written, viewport and scissor over the whole
+    // target, no discard, no depth / stencil target) neither loads nor clears that target: everything in it is drawn over
+    if ((lso_mask() & 32) && pend.on && pend.ri.colorAttachmentCount == 1 && !pend.ri.pDepthAttachment && !pend.ri.pStencilAttachment &&
+        (pend.ca[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || pend.ca[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && st.rt.ncolor == 1 && st.rt.color[0] && st.rt.color[0]->width >= 1280 && r->x[2] <= 6 && (indexed ? r->x[6] <= 1 : r->x[4] <= 1) &&
+        !(st.color_state[0] & 1) && (st.channel_mask & 0xF) == 0xF && st.viewport[0][0] <= 0 && st.viewport[0][1] <= 0 &&
+        st.viewport[0][2] >= st.rt.color[0]->width && st.viewport[0][3] >= st.rt.color[0]->height && st.scissor[0][0] <= 0 &&
+        st.scissor[0][1] <= 0 && st.scissor[0][2] >= (int)st.rt.color[0]->width && st.scissor[0][3] >= (int)st.rt.color[0]->height &&
+        pr->fi && pr->fi->msl && !strstr(pr->fi->msl, "discard")) {
+        pend.ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        static int nl;
+        if (nl++ < 6) LOG("[lso] full-screen pass %ux%u: no load\n", st.rt.color[0]->width, st.rt.color[0]->height);
+    }
+#endif
     pass_commit();
     VkCommandBuffer cb = vk_cmd();
 
