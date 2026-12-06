@@ -1813,10 +1813,10 @@ typedef struct {
     bool prep, pcopy, pbda;      // (shader preparation: translated for the global memory mode the game will use)
     uint64_t prep_vh, prep_fh;   // (prepared: its shaders' code hashes)
     _Atomic bool prep_taken;     // (prepared: its compile started - by the preparation's workers or, first, the game's)
-#endif
     VkShaderModule vs_alt;  // (LARECOMP_VK_SHADOW_HALF: its vertex shader with the GPU's half conversion, shadow maps)
     int vs_alt_state;       // 0 not built, 1 built, 2 failed (vs_alt_lock)
     int8_t has_h2f;         // (its vertex shader converts halves bitwise: 0 unknown, 1 yes, 2 no)
+#endif
 } Prog;
 
 #ifdef __ANDROID__
@@ -2719,13 +2719,12 @@ static VkShaderModule prog_vs_alt(Prog *p) {
 static void build_pipeline(void *arg) {
     Pipe *pp = arg;
     PipeKey *k = &pp->k;
-    VkShaderModule vsm = k->prog->vs;
-#ifdef __ANDROID__
-    if (k->poly_fill & 2) { VkShaderModule a = prog_vs_alt(k->prog); if (a) vsm = a; }
-#endif
     VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vsm, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = k->prog->fs, .pName = "main"}};
+#ifdef __ANDROID__
+    if (k->poly_fill & 2) { VkShaderModule a = prog_vs_alt(k->prog); if (a) stages[0].module = a; }  // (shadow-map variant)
+#endif
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
@@ -2747,7 +2746,10 @@ static void build_pipeline(void *arg) {
                                                  .topology = topo_class_base(k->topo_class)};
     VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                                                 .polygonMode = (k->poly_fill & 1) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1};
+                                                 .polygonMode = k->poly_fill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1};
+#ifdef __ANDROID__
+    rs.polygonMode = (k->poly_fill & 1) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE;  // (bit 1: the shadow-map variant)
+#endif
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -5371,8 +5373,8 @@ static void draw_(CmdRec *r, bool indexed) {
         reuse = !e || atoi(e) != 0;
         verify = getenv("LARECOMP_VK_PIPE_VERIFY") != NULL;
     }
-    uint8_t vs_half = 0;
 #ifdef __ANDROID__
+    uint8_t vs_half = 0;
     if (shadow_half_on() && !st.rt.ncolor && st.rt.depth && st.rt.depth->width == 2048 && st.rt.depth->height == 2048) {
         if (!pr->has_h2f) pr->has_h2f = pr->vi && pr->vi->msl && strstr(pr->vi->msl, "float h2f(uint h)") &&
                                         strstr(pr->vi->msl, "\nuint hpack(vec2 r") ? 1 : 2;
@@ -5380,8 +5382,11 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 #endif
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
-               last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls && (last_pipeline->k.poly_fill & 2) == vs_half &&
+               last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls &&
                (VK_EDS || !memcmp(&last_pipeline->k.fx, &pfx, sizeof pfx));
+#ifdef __ANDROID__
+    hit = hit && (last_pipeline->k.poly_fill & 2) == vs_half;
+#endif
     Pipe *pp = hit ? last_pipeline : NULL;
     if (!hit || verify) {
         uint32_t rt_fmt[8] = {0};
@@ -5391,8 +5396,8 @@ static void draw_(CmdRec *r, bool indexed) {
         PipeKey k;
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples);
         k.fx = pfx;
-        k.poly_fill |= vs_half;
 #ifdef __ANDROID__
+        k.poly_fill |= vs_half;
         // (consecutive draws mostly share their pipeline: a compare instead of the serial hash of the ~700-byte key)
         static PipeKey last_k;
         static uint64_t last_ph;
