@@ -318,12 +318,14 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
                "layout(location = 0) out vec2 uv;\n"
                "layout(location = 1) out vec2 fx;\n"
+               "layout(location = 2) out float enc;\n"
                "void main() {\n"
                "  vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n"
                "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
                "  vec2 u = vec2(p.x, pc.a.x > 0.5 ? 1.0 - p.y : p.y);\n"
                "  uv = pc.crop.xy + u * pc.crop.zw;\n"
                "  fx = vec2(pc.a.z, length(pc.crop.zw));\n"
+               "  enc = pc.a.y;\n"
                "}\n";
     }
     if (!strcmp(name, "present.frag")) {
@@ -332,13 +334,17 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 1) in vec2 fx;\n"
+               "layout(location = 2) in float enc;\n"
                "layout(location = 0) out vec4 o;\n"
+               // (enc > 0.5: a linear picture - LARECOMP_VK_PRESENT_CONV, Adreno 5xx: the game's conversion copy into an sRGB image
+               // skipped - encoded here as that image's storage would hold it)
+               "vec3 se(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n"
                "void main() {\n"
-               "  if (fx.x <= 0.0) { o = vec4(texture(t, uv).rgb, 1.0); return; }\n"
+               "  if (fx.x <= 0.0) { vec3 c = texture(t, uv).rgb; o = vec4(enc > 0.5 ? se(c) : c, 1.0); return; }\n"
                "  vec3 c = vec3(0.0);\n"
                "  float r = 0.16 * fx.y;\n"
                "  for (int j = 0; j < 4; j++)\n"
-               "    for (int i = 0; i < 4; i++) c += textureLod(t, uv + (vec2(i, j) - 1.5) * (r / 1.5), 0.0).rgb;\n"
+               "    for (int i = 0; i < 4; i++) { vec3 x = textureLod(t, uv + (vec2(i, j) - 1.5) * (r / 1.5), 0.0).rgb; c += enc > 0.5 ? se(x) : x; }\n"
                "  o = vec4(c / 16.0 * fx.x, 1.0);\n"
                "}\n";
     }

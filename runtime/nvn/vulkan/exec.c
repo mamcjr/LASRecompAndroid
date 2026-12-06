@@ -3207,6 +3207,16 @@ static bool fmt_exact(VkFormat s, VkFormat d) {  // every value of s representab
     return s == d || (s == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && d == VK_FORMAT_R16G16B16A16_SFLOAT);
 }
 
+// LARECOMP_VK_PRESENT_CONV (Adreno 5xx: old_adreno; =1 / 0 elsewhere / there): the game's conversion copy of its final picture into the image it presents
+// (1920x1080 RGBA16F -> RGBA8 sRGB, ~1 ms) not made at that moment: the window's present samples the source and encodes
+// it as the sRGB image would store it (present.frag enc). The copy stays owed (a stale alias): made if the image is
+// read before being overwritten whole (alias_catch_up), as the other skipped copies. Not with SMAA / FSR / SGSR (their
+// passes take the presented image as stored).
+int present_conv(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_PRESENT_CONV"); on = e && *e ? atoi(e) : old_adreno(); }  // (-0.8 ms, same picture)
+    return on && g_settings.antialias != AA_SMAA && g_settings.upscaler != UPSCALE_FSR1 && g_settings.upscaler != UPSCALE_SGSR1;
+}
 static int copy_opt(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_VK_COPY_OPT"); on = e && *e ? atoi(e) : 1; }
@@ -3306,6 +3316,15 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
 }
 
 // the texture whose image holds t's contents (t itself unless it is an alias)
+NvnTexture *vk_present_source(NvnTexture *t, bool *enc) {  // (device.c)
+    *enc = false;
+    if (present_conv())
+        for (int i = 0; i < nstale; i++)
+            if (stale[i].dst == t && alias_valid(&stale[i]) && stale[i].src->backend &&
+                ((TexBackend *)stale[i].src->backend)->format != ((TexBackend *)t->backend)->format) { *enc = true; return stale[i].src; }
+    return t;
+}
+float g_present_enc;  // (vk_present_draw / vk_present_backdrop: pv[1])
 static NvnTexture *alias_read(NvnTexture *t) {
     for (int i = 0; i < naliases; i++)
         if (aliases[i].dst == t) {
@@ -6233,6 +6252,24 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
             (void *)st_, st_->width, st_->height, st_->format, slv, sr[0], sr[1], sr[3], sr[4], s->width, s->height, (void *)dt, dt->width,
             dt->height, dt->format, dlv, dr[0], dr[1], dr[3], dr[4], d->width, d->height, sx0, sy0, sw, sh, dx0, dy0, dw, dh,
             (unsigned long long)flags);
+    if (present_conv() && renderer_texture_presented(dt) && !is_ds(s) && s->format != d->format && sx0 == 0 && sy0 == 0 && dx0 == 0 &&
+        dy0 == 0 && sw == (int)s->width && sh == (int)s->height && dw == (int)d->width && dh == (int)d->height && s->width == d->width &&
+        s->height == d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && s->levels == 1 && d->levels == 1 && s->layers == 1 &&
+        d->layers == 1 && s->samples == 1 && d->samples == 1 && s->image && d->image &&
+        (d->format == VK_FORMAT_R8G8B8A8_SRGB || d->format == VK_FORMAT_B8G8R8A8_SRGB) &&
+        (s->format == VK_FORMAT_R16G16B16A16_SFLOAT || s->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+        nstale < (int)(sizeof stale / sizeof stale[0])) {
+        alias_before_write(dt, d->aspect, "copy dst");
+        alias_catch_up(st_);
+        NvnTexture *src = alias_read(st_);
+        if (src == st_) {
+            stale[nstale++] = (CopyAlias){st_, dt, s->image, d->image, false};
+            stat_alias_skipped++;
+            static int nl;
+            if (nl++ < 2) LOG("[present-conv] %ux%u copy into the presented image: deferred\n", s->width, s->height);
+            return;
+        }
+    }
     if (copy_opt() && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && sw == (int)s->width && sh == (int)s->height && dw == (int)d->width &&
         dh == (int)d->height && slv == 0 && dlv == 0 && sly == 0 && dly == 0 && alias_make(st_, dt, s, d)) {
         if (ct_on()) LOG("[ct] alias made %p -> %p\n", (void *)st_, (void *)dt);
@@ -6572,7 +6609,7 @@ void vk_present_backdrop(VkCommandBuffer cb, float x, float y, float w, float h,
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {x, y, w, h, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    float pv[8] = {flip ? 1.0f : 0.0f, 0, light, 0, uvr[0], uvr[1], uvr[2], uvr[3]};
+    float pv[8] = {flip ? 1.0f : 0.0f, g_present_enc, light, 0, uvr[0], uvr[1], uvr[2], uvr[3]};
     vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
@@ -6596,7 +6633,12 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {vx, vy, vw, vh, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    {
+        float pq[8];
+        memcpy(pq, pv, sizeof pq);
+        pq[1] = g_present_enc;
+        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pq);
+    }
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &full);

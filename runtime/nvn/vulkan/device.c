@@ -1590,6 +1590,16 @@ void backend_present(NvnTexture *t) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
+#ifdef __ANDROID__
+    {   // (LARECOMP_VK_PRESENT_CONV, exec.c: the game's conversion copy into this image skipped - drawn from its source)
+        extern NvnTexture *vk_present_source(NvnTexture *t, bool *enc);
+        extern float g_present_enc;
+        bool enc = false;
+        NvnTexture *src = vk_present_source(t, &enc);
+        g_present_enc = enc ? 1.0f : 0.0f;
+        if (src != t && src->backend) b = vk_tex(src, true);
+    }
+#endif
     vk_end_pass();
     extern void vk_dclear_flush_all(void);  // (exec.c deferred clears: none outlives the frame)
     vk_dclear_flush_all();
