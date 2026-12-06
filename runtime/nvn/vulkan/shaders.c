@@ -163,11 +163,146 @@ static char *adreno5_rewrite(const char *src, int stage) {
     return b.p;
 }
 
+// ---- XMAD chains fused (exact): Maxwell builds a 32-bit multiply out of 16-bit XMADs, which the translator emits one
+// by one. Recognized (as the translator writes them, adjacent):
+//   2 blocks, B an immediate (< 0x10000):  T = A.lo * B + C;  R = (A.hi * B) << 16 + T          ->  R = A * B + C
+//   3 blocks, B a register:  T = A.lo * B.lo + C;  M = mrg(A.lo * B.hi);  R = (A.hi * M.hi) << 16 + T + (M << 16)
+//                                                                                                  ->  R = A * B + C
+// (mod 2^32: the same bits). The earlier blocks stay (their registers may be read later; unread, the compiler drops
+// them); the last one becomes the multiply, its operands read before the first block. LARECOMP_VK_XMAD_FUSE=0: off.
+typedef struct {
+    const char *at, *end;  // block text [at, end)
+    char A[48], B[48], C[64], xbu[48];
+    int sa, sb, dst;       // shifts; destination register (-1: none)
+    bool sign, psl, mrg, ext, wcc, cc_full, cc_cbcc;
+    char cbcc_reg[16];
+} XBlk;
+static bool xblk_parse(const char *q, XBlk *k) {
+    memset(k, 0, sizeof *k);
+    int used = 0;
+    if (strncmp(q, "    { uint xa = (", 17)) return false;
+    if (sscanf(q, "    { uint xa = (%47[^ ] >> %d) & 0xFFFFu; uint xb = (%47[^ ] >> %d) & 0xFFFFu; uint xbu = %47[^;];%n",
+               k->A, &k->sa, k->B, &k->sb, k->xbu, &used) != 5 || !used) return false;
+    const char *e = strstr(q, "\n    }\n");
+    if (!e) return false;
+    k->at = q; k->end = e + 7;
+    char body[1024];
+    size_t n = (size_t)(e - q);
+    if (n >= sizeof body) return false;
+    memcpy(body, q, n); body[n] = 0;
+    k->sign = strstr(body, "uint(int(short") != NULL;
+    k->psl = strstr(body, "prod <<= 16;") != NULL;
+    k->mrg = strstr(body, "res = (res & 0xFFFFu) | (xbu << 16);") != NULL;
+    k->ext = strstr(body, "(cc & 1u)") != NULL;
+    k->wcc = strstr(body, "cc = (res < prod)") != NULL;
+    const char *c = strstr(body, "uint cc_ = ");
+    if (!c) return false;
+    c += 11;
+    const char *ce = strchr(c, ';');
+    if (!ce || ce - c >= 63) return false;
+    char cc[64];
+    memcpy(cc, c, (size_t)(ce - c)); cc[ce - c] = 0;
+    if (sscanf(cc, "%15s + (xbu << 16)", k->cbcc_reg) == 1 && strstr(cc, " + (xbu << 16)")) k->cc_cbcc = true;
+    else if (!strstr(cc, "&") && !strstr(cc, ">>") && !strstr(cc, "xa") && !strstr(cc, "xb")) { k->cc_full = true; strcpy(k->C, cc); }
+    k->dst = -1;
+    for (const char *d = body; (d = strstr(d, "\n      r")); d++)
+        if (sscanf(d, "\n      r%d = res;", &k->dst) == 1) break;
+    return true;
+}
+static int reg_of(const char *s) { int r, u = 0; return sscanf(s, "r%d%n", &r, &u) == 1 && !s[u] ? r : -1; }
+static bool imm16(const char *s, unsigned *v) { int u = 0; return sscanf(s, "0x%xu%n", v, &u) == 1 && !s[u] && *v < 0x10000; }
+static char *xmad_fuse(const char *src) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_XMAD_FUSE"); on = e ? atoi(e) != 0 : 1; }
+    if (!on || !strstr(src, "{ uint xa = (")) return NULL;
+    Sb b = {0};
+    int nf = 0;
+    for (const char *q = src; *q;) {
+        XBlk k1, k2, k3;
+        if (q[0] == ' ' && xblk_parse(q, &k1) && !k1.sign && !k1.psl && !k1.mrg && !k1.ext && !k1.wcc && k1.cc_full &&
+            k1.sa == 0 && k1.sb == 0 && k1.dst >= 0 && xblk_parse(k1.end, &k2) && !k2.sign && !k2.ext && !k2.wcc) {
+            int rA = reg_of(k1.A), rC = reg_of(k1.C);
+            unsigned iv;
+            // 2 blocks, immediate B
+            if (rA >= 0 && imm16(k1.B, &iv) && !strcmp(k2.A, k1.A) && !strcmp(k2.B, k1.B) && k2.sa == 16 && k2.sb == 0 &&
+                k2.psl && !k2.mrg && k2.cc_full && reg_of(k2.C) == k1.dst && k2.dst >= 0 && k1.dst != rA && rC != k1.dst) {
+                char t[256];
+                sb_put(&b, k1.at, (size_t)(k1.end - k1.at));
+                snprintf(t, sizeof t, "    r%d = ((r%d * 0x%xu) + %s);\n", k2.dst, rA, iv, k1.C);
+                sb_str(&b, t);
+                q = k2.end; nf++;
+                continue;
+            }
+            // 3 blocks, register B
+            int rB = reg_of(k1.B);
+            if (rA >= 0 && rB >= 0 && !strcmp(k2.A, k1.A) && !strcmp(k2.B, k1.B) && k2.sa == 0 && k2.sb == 16 && !k2.psl &&
+                k2.mrg && k2.cc_full && !strcmp(k2.C, "0u") && k2.dst >= 0 && k1.dst != rA && k1.dst != rB &&
+                xblk_parse(k2.end, &k3) && !k3.sign && !k3.ext && !k3.wcc && !k3.mrg && k3.psl && k3.cc_cbcc &&
+                !strcmp(k3.A, k1.A) && k3.sa == 16 && reg_of(k3.B) == k2.dst && k3.sb == 16 && reg_of(k3.xbu) == k2.dst &&
+                reg_of(k3.cbcc_reg) == k1.dst && k2.dst != rA && k2.dst != k1.dst && k3.dst >= 0) {
+                char t[256];
+                snprintf(t, sizeof t, "    uint xmf%d_ = (r%d * r%d) + %s;\n", nf, rA, rB, k1.C);
+                sb_str(&b, t);
+                sb_put(&b, k1.at, (size_t)(k2.end - k1.at));
+                snprintf(t, sizeof t, "    r%d = xmf%d_;\n", k3.dst, nf);
+                sb_str(&b, t);
+                q = k3.end; nf++;
+                continue;
+            }
+        }
+        // the high half of a 2-block chain whose low half came earlier, straight-line code in between that leaves its
+        // operands and the low half's result alone
+        if (q[0] == ' ' && xblk_parse(q, &k2) && !k2.sign && !k2.ext && !k2.wcc && !k2.mrg && k2.psl && k2.sa == 16 &&
+            k2.sb == 0 && k2.cc_full && k2.dst >= 0) {
+            unsigned iv;
+            int rA = reg_of(k2.A), rT = reg_of(k2.C);
+            if (rA >= 0 && rT >= 0 && imm16(k2.B, &iv)) {
+                char pat[96];
+                snprintf(pat, sizeof pat, "    { uint xa = (r%d >> 0) & 0xFFFFu; uint xb = (%s >> 0) & 0xFFFFu;", rA, k2.B);
+                const char *lo = NULL;
+                for (const char *z = q - 1; z >= src && q - z < 4000; z--)
+                    if (*z == ' ' && !strncmp(z, pat, strlen(pat))) { lo = z; break; }
+                if (lo && xblk_parse(lo, &k1) && !k1.sign && !k1.psl && !k1.mrg && !k1.ext && !k1.wcc && k1.cc_full &&
+                    k1.dst == rT && k1.end <= q) {
+                    int rC = reg_of(k1.C);
+                    bool ok = rC != rT && rA != rT;
+                    char pa[16], pt[16], pc[16];
+                    snprintf(pa, sizeof pa, "r%d = ", rA); snprintf(pt, sizeof pt, "r%d = ", rT); snprintf(pc, sizeof pc, "r%d = ", rC);
+                    static const char *const kw[] = {"if (", "for (", "while", "else", "case ", "default:", "break;",
+                                                     "continue;", "return", "do {", "switch", "discard", "#"};
+                    int dep = 0;
+                    for (const char *z = k1.end; z < q && ok; z++) {
+                        if (*z == '{') dep++;
+                        else if (*z == '}' && --dep < 0) ok = false;
+                        if ((z[-1] == ' ' || z[-1] == '\n' || z[-1] == '{' || z[-1] == ';') &&
+                            (!strncmp(z, pa, strlen(pa)) || !strncmp(z, pt, strlen(pt)) || (rC >= 0 && !strncmp(z, pc, strlen(pc)))))
+                            ok = false;
+                        for (size_t k = 0; k < sizeof kw / sizeof kw[0] && ok; k++) if (!strncmp(z, kw[k], strlen(kw[k]))) ok = false;
+                    }
+                    if (ok && dep == 0) {
+                        char t[256];
+                        snprintf(t, sizeof t, "    r%d = ((r%d * 0x%xu) + %s);\n", k2.dst, rA, iv, k1.C);
+                        sb_str(&b, t);
+                        q = k2.end; nf++;
+                        continue;
+                    }
+                }
+            }
+        }
+        sb_put(&b, q, 1); q++;
+    }
+    if (!nf) { free(b.p); return NULL; }
+    static int nlog;
+    if (nlog++ < 3) LOG("[shader] XMAD chains fused into 32-bit multiplies (%d in this shader)\n", nf);
+    return b.p;
+}
+
 static uint32_t *glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);
 // (Adreno 5xx: vk_cbr_select) the GLSL rewritten for its driver before SPIR-V
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
     if (!vk_cbr_select()) return glsl_to_spirv(src, stage, name, nwords);
     char *f = NULL;
+    if (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT) f = xmad_fuse(src);
     char *a = adreno5_rewrite(f ? f : src, stage);
     uint32_t *res = glsl_to_spirv(a ? a : f ? f : src, stage, name, nwords);
     free(a);
