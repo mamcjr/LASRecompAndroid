@@ -1,3 +1,4 @@
+#include <ctype.h>
 // Executes recorded NVN command lists with Vulkan (port of renderer.m; same structure, same behaviour).
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_timer.h>
@@ -2132,6 +2133,36 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
 static uint64_t xcfg_hash(XCfg c) { return hmix(0xcbf29ce484222325ull, &c, sizeof c); }
 #endif
 
+// The compiler's constants (cb1: stored after the shader's code, bound as they are - cbuf_info k == 1) never change
+// for a program: its reads at fixed offsets become the values themselves, so the driver's compiler folds what they
+// feed (the same values the buffer would give: the picture can't change). Reads past the stored constants and the
+// indexed ones (cbr) stay buffer reads. Adreno 5xx (old_adreno); LARECOMP_VK_FOLD_CB1=1 / 0 elsewhere / there.
+static char *fold_cb1(char *src, const uint8_t *k, size_t kbytes) {
+    if (!src || !k || !kbytes) return src;
+    size_t n = strlen(src), cap = n + 64, o = 0;
+    char *out = malloc(cap);
+    if (!out) return src;
+    int folded = 0;
+    for (size_t i = 0; i < n;) {
+        unsigned a, b; int used = 0;
+        if (src[i] == 'c' && !strncmp(src + i, "cb1[", 4) && (i == 0 || !(isalnum((unsigned char)src[i - 1]) || src[i - 1] == '_')) &&
+            sscanf(src + i, "cb1[%u][%u]%n", &a, &b, &used) == 2 && used > 0 && b < 4 && (size_t)a * 16 + b * 4 + 4 <= kbytes) {
+            uint32_t v;
+            memcpy(&v, k + (size_t)a * 16 + b * 4, 4);
+            if (o + 16 >= cap) { cap = cap * 2 + 16; char *t = realloc(out, cap); if (!t) { free(out); return src; } out = t; }
+            o += (size_t)sprintf(out + o, "0x%08xu", v);
+            i += (size_t)used;
+            folded++;
+            continue;
+        }
+        if (o + 2 >= cap) { cap = cap * 2 + 16; char *t = realloc(out, cap); if (!t) { free(out); return src; } out = t; }
+        out[o++] = src[i++];
+    }
+    out[o] = 0;
+    if (!folded) { free(out); return src; }
+    free(src);
+    return out;
+}
 static void translate_program(void *arg) {
     Prog *p = arg;
     pthread_mutex_lock(&translate_lock);
@@ -2156,6 +2187,14 @@ static void translate_program(void *arg) {
         LOG("[shader] FS translate failed: %s\n", p->fi->error);
         atomic_store(&p->state, 2);
         return;
+    }
+    {
+        static int fold = -1;
+        if (fold < 0) { const char *e = getenv("LARECOMP_VK_FOLD_CB1"); fold = e ? atoi(e) != 0 : old_adreno(); }
+        if (fold) {
+            if (p->const_bytes[0]) p->vi->msl = fold_cb1(p->vi->msl, (const uint8_t *)(uintptr_t)(p->code[0] + p->cmax[0]), p->const_bytes[0]);
+            if (p->const_bytes[1]) p->fi->msl = fold_cb1(p->fi->msl, (const uint8_t *)(uintptr_t)(p->code[1] + p->cmax[1]), p->const_bytes[1]);
+        }
     }
 #ifdef __ANDROID__
     {   // LARECOMP_DUMP_FS=<fs hash, as [gpuprof] / [fshash] print it>: that fragment shader's GLSL (and its vertex
