@@ -1591,6 +1591,8 @@ void backend_present(NvnTexture *t) {
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
+    extern void vk_dclear_flush_all(void);  // (exec.c deferred clears: none outlives the frame)
+    vk_dclear_flush_all();
     static const float black[4] = {0, 0, 0, 1};
     uint64_t t0 = SDL_GetTicksNS();
     bool have = vk_frame_begin(black);
