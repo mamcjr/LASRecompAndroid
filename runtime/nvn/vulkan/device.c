@@ -2023,6 +2023,34 @@ bool vk_lrz_auto(const char *name) {
 }
 static bool g_lrz_at_start = true;
 bool vk_lrz_at_start(void) { return g_lrz_at_start; }  // (the start screen: a change needs a restart)
+
+// The driver's own switches from the settings (Driver compatibility > Driver variables; from BOTWRecomp #227: Samsung
+// phones under Turnip want FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1): NAME=value pairs, each up to the next space,
+// tab or ';', or a ',' that comes before another NAME= (a pasted "TU_DEBUG=nolrz,FD_DEV_FEATURES=x" is two; a value's
+// own commas stay: "TU_DEBUG=nolrz,noubwc"). Set once, when the app starts, before the driver loads.
+static char g_driver_env_at_start[256];
+const char *vk_driver_env_at_start(void) { return g_driver_env_at_start; }
+static bool env_name_at(const char *q) {  // a NAME= starts here
+    if (!((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || *q == '_')) return false;
+    while ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '_') q++;
+    return *q == '=';
+}
+static void driver_env_apply(void) {
+    char buf[sizeof g_settings.driver_env];
+    snprintf(buf, sizeof buf, "%s", g_settings.driver_env);
+    snprintf(g_driver_env_at_start, sizeof g_driver_env_at_start, "%s", g_settings.driver_env);
+    for (char *p = buf; *p;) {
+        while (*p == ' ' || *p == '\t' || *p == ';' || *p == ',') p++;
+        char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ';' && !(*p == ',' && env_name_at(p + 1))) p++;
+        if (*p) *p++ = 0;
+        char *eq = strchr(start, '=');
+        if (!eq || eq == start) continue;
+        *eq = 0;
+        setenv(start, eq + 1, 1);
+        LOG("[vk] driver variable from the settings: %s=%s\n", start, eq + 1);
+    }
+}
 const char *vk_gpu_name(void) { return g_vk.props.deviceName; }
 #endif
 
@@ -2057,7 +2085,13 @@ void ui_window_init(void) {
             lrz = !model[0] || vk_lrz_auto(model);
         }
         g_lrz_at_start = lrz != 0;
+        driver_env_apply();  // (the player's own: a TU_DEBUG there gets LRZ's nolrz added below)
         if (!lrz && !getenv("TU_DEBUG")) setenv("TU_DEBUG", "nolrz", 1);
+        else if (!lrz && !strstr(getenv("TU_DEBUG"), "nolrz")) {
+            char td[300];
+            snprintf(td, sizeof td, "%s,nolrz", getenv("TU_DEBUG"));
+            setenv("TU_DEBUG", td, 1);
+        }
         LOG("[vk] Turnip LRZ %s (%s%s)%s%s\n", lrz ? "on" : "off", g_settings.turnip_lrz < 0 ? "automatic: " : "settings",
             g_settings.turnip_lrz < 0 ? (model[0] ? model : "GPU unknown") : "", getenv("TU_DEBUG") ? ", TU_DEBUG=" : "",
             getenv("TU_DEBUG") ? getenv("TU_DEBUG") : "");

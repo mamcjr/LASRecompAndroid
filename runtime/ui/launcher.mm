@@ -509,6 +509,7 @@ extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_lrz_auto(const char *name);
 extern "C" bool vk_lrz_at_start(void);
+extern "C" const char *vk_driver_env_at_start(void);  // (Driver variables as the app started: vulkan/device.c)
 extern "C" const char *vk_gpu_name(void);
 static std::string g_log_folder;  // its name ("Download/LASRecomp"), "" with none
 static bool g_log_folder_read;
@@ -1559,6 +1560,25 @@ static void prelaunch_tab(float sc) {
             ImGui::Text("%s", tr("Restart LAS Recomp to apply it."));
             ImGui::SameLine();
             ImGui::PushID("lrz");  // (the driver's own Restart now may be showing too)
+            if (ImGui::Button(tr("Restart now"))) {
+                settings_save();
+                android_call("restartApp");
+            }
+            ImGui::PopID();
+        }
+        ImGui::Spacing();
+        ImGui::Text("%s", tr("Driver variables"));
+        ImGui::SetNextItemWidth(-1);
+        if (ui_input_text("##driverenv", g_settings.driver_env, sizeof g_settings.driver_env, 0, "TU_DEBUG=... FD_DEV_FEATURES=...",
+                          tr("Driver variables")))
+            changed = true;
+        ImGui::TextDisabled("%s", tr("The driver's own switches, NAME=value separated by spaces (for example Turnip's "
+                                     "TU_DEBUG or FD_DEV_FEATURES), for a driver bug a known switch works around. Leave it "
+                                     "empty if you don't know one. Applies when LAS Recomp restarts."));
+        if (strcmp(g_settings.driver_env, vk_driver_env_at_start())) {  // (set before the driver loads, at the app's start)
+            ImGui::Text("%s", tr("Restart LAS Recomp to apply it."));
+            ImGui::SameLine();
+            ImGui::PushID("drvenv");
             if (ImGui::Button(tr("Restart now"))) {
                 settings_save();
                 android_call("restartApp");
