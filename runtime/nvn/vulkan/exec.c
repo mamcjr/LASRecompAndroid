@@ -2263,6 +2263,7 @@ typedef struct {
     uint8_t no_int64, map_all, bda, miss_log, brx_window, static_stacks, structured, no_switch, no_local_struct,
         native_half, fast_minmax, no_subgroup;  // (no_subgroup: was padding, 0 - the other devices' keys unchanged)
     uint32_t miss_stages;
+    uint8_t old_adreno;  // (after the rest, hashed only when set: the other devices' keys unchanged)
 } XCfg;
 static XCfg xcfg(bool copy, bool bda) {
     XCfg c = {0};
@@ -2283,6 +2284,7 @@ static XCfg xcfg(bool copy, bool bda) {
     // Vulkan 1.0 (Adreno 5xx): SPIR-V 1.0 has no subgroup operations (maxwell_no_subgroup). LARECOMP_VK_NO_SUBGROUP=1
     // (test): that path on any driver.
     c.no_subgroup = g_vk.api < VK_API_VERSION_1_1 || g_vk.no_subgroup || getenv("LARECOMP_VK_NO_SUBGROUP") != NULL;
+    c.old_adreno = old_adreno();  // (maxwell_old_adreno: compute shaders' global memory search, BRX jump tables)
     return c;
 }
 static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
@@ -2295,13 +2297,16 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
     maxwell_static_stacks = c->static_stacks;
     maxwell_structured = c->structured;
     maxwell_no_switch = c->no_switch;
-    maxwell_old_adreno = old_adreno();
+    maxwell_old_adreno = c->old_adreno;
     maxwell_no_local_struct = c->no_local_struct;
     maxwell_native_half = c->native_half;
     maxwell_fast_minmax = c->fast_minmax;
     maxwell_no_subgroup = c->no_subgroup;
 }
-static uint64_t xcfg_hash(XCfg c) { return hmix(0xcbf29ce484222325ull, &c, sizeof c); }
+static uint64_t xcfg_hash(XCfg c) {
+    uint64_t h = hmix(0xcbf29ce484222325ull, &c, offsetof(XCfg, old_adreno));  // (the whole struct before old_adreno)
+    return c.old_adreno ? hmix(h, &c.old_adreno, 1) : h;
+}
 #endif
 
 #ifdef __ANDROID__
@@ -5227,16 +5232,6 @@ static void build_compute(void *arg) {
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
     if (r != VK_SUCCESS) LOG("[compute] pipeline failed: %d\n", r);
 }
-#ifdef __ANDROID__
-// A prepared compute program's build: from the preparation's queue or, first, the game's (compute_program) - as
-// compile_prepared for the draws' programs. Without it a compute shader the game needs waited for the whole skipped
-// preparation's queue on its 2 background workers: minutes of skipped dispatches - BowWow (the chain chomp at Mabe
-// Village) never drawn, its model posed by that dispatch (2026-12-05)
-static void build_compute_prepared(void *arg) {
-    CsProg *cp = arg;
-    if (!atomic_exchange(&cp->p.prep_taken, true)) build_compute(cp);
-}
-#endif
 
 static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[256];  // compute programs by code address
 
@@ -5262,7 +5257,7 @@ static void translate_compute(void *arg) {
     }
     save_glsl(cp->si->msl, cp->addr, "cs");
 #ifdef __ANDROID__
-    if (cp->p.prep) { prep_job(build_compute_prepared, cp); return; }
+    if (cp->p.prep) { prep_job(build_compute, cp); return; }
 #endif
     run_job(build_compute, cp);
 }
@@ -5272,15 +5267,7 @@ static CsProg *compute_program(NvnProgram *np) {
     if (!ss->code_addr) return NULL;
     struct CsEnt *tab = g_cs_tab;
     int n = g_cs_n;
-    for (int i = 0; i < n; i++)
-        if (tab[i].addr == ss->code_addr) {
-#ifdef __ANDROID__
-            CsProg *c = tab[i].cp;  // (a prepared one whose translation had not finished when first asked for)
-            if (c && c->p.prep && atomic_load(&c->p.state) == 0 && c->si && !atomic_load(&c->p.prep_taken) && prep_priority())
-                run_job(build_compute_prepared, c);
-#endif
-            return tab[i].cp;
-        }
+    for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr) return tab[i].cp;
 #ifdef __ANDROID__
     {   // prepared before the game (the same code, local size and translator switches)
         uint32_t local[3];
@@ -5292,12 +5279,8 @@ static CsProg *compute_program(NvnProgram *np) {
         if (ch) {
             uint64_t ck = cs_content_key(ch, local, xcfg_hash(xcfg(gcopy_mode, gmem_bda != 0)));
             CsProg *pc = prep_cs_n ? PREP_GET(prep_cs, ck) : NULL;
-            if (!atomic_load(&prep_game_on) && prep_priority()) atomic_store(&prep_game_on, true);
             if (pc) {
                 if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = pc; g_cs_n = n + 1; }
-                // still in the preparation's queue (it was skipped): built now, on the game's workers
-                if (atomic_load(&pc->p.state) == 0 && pc->si && !atomic_load(&pc->p.prep_taken) && prep_priority())
-                    run_job(build_compute_prepared, pc);
                 return pc;
             }
             if (shader_rec_recording()) {
