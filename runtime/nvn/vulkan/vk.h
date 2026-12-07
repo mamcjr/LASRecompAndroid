@@ -29,6 +29,11 @@ void vk_android_load(void);  // android_driver.c: the Vulkan driver (adrenotools
 void vk_wait_ready(void);    // device.c: until the device exists (the window's thread makes it)
 // device.c: the driver's VkPhysicalDeviceDriverProperties, or what is known without it (Vulkan 1.0 drivers)
 void vk_driver_properties(VkPhysicalDeviceDriverProperties *d);
+// device.c: FPCR 0 (the host's) on this thread, returning what to put back (0: nothing); vk_fp_put puts it back;
+// vk_fp_thread at a host thread's start (made from a game thread, it inherited the game's flush-to-zero)
+uint64_t vk_fp_host(const char *where);
+void vk_fp_put(uint64_t fpcr);
+void vk_fp_thread(const char *name);
 #endif
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
     FATAL("%s failed: %d (%s:%d)\n", #x, r_, __FILE__, __LINE__); } } while (0)

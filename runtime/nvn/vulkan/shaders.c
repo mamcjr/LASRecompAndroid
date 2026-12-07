@@ -203,7 +203,13 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 #endif
     shaderc_compile_options_set_optimization_level(o, optimized ? shaderc_optimization_level_performance
                                                                                   : shaderc_optimization_level_zero);
+#ifdef __ANDROID__
+    uint64_t fpcr = vk_fp_host("shaderc");  // (its optimizer folds constants in the thread's FP mode)
+#endif
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
+#ifdef __ANDROID__
+    vk_fp_put(fpcr);
+#endif
     shaderc_compile_options_release(o);
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
         static int nlog;

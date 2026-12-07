@@ -1039,6 +1039,9 @@ static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 
 static void *worker(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-compile");  // (made from a game thread: its FPCR - device.c vk_fp_host)
+#endif
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -1069,6 +1072,9 @@ static pthread_mutex_t tjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *translator(void *a) {
     (void)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-translate");
+#endif
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
         while (!tjobs_head) pthread_cond_wait(&tjobs_cond, &tjobs_lock);
@@ -1874,6 +1880,9 @@ static pthread_mutex_t pjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *prep_worker(void *a) {
     int index = (int)(intptr_t)a;
+#ifdef __ANDROID__
+    vk_fp_thread("vk-prepare");
+#endif
     for (;;) {
         while (index >= PREP_BG_WORKERS && atomic_load(&prep_game_on)) {
             struct timespec ts = {0, 20000000};
@@ -4976,6 +4985,13 @@ void renderer_prepare_tag(char *out, size_t n) {
     prep_mode(&copy, &bda);
     VkPhysicalDeviceDriverProperties d;
     vk_driver_properties(&d);  // (device.c: a Vulkan 1.0 driver may lack the structure)
+#ifdef __ANDROID__
+    // (" | fp0": pipelines compiled with the host's FPCR since, in a new cache file - device.c - so prepared again once)
+    snprintf(out, n, "translator %s | %s | %s %s %#x | memory %s | xcfg %016llx | fp0", SHADER_TRANSLATOR_ID,
+             g_vk.props.deviceName, d.driverName, d.driverInfo, g_vk.props.driverVersion,
+             copy ? "copy" : bda ? "placed, pointer" : "placed", (unsigned long long)xcfg_hash(xcfg(copy, bda)));
+    return;
+#endif
     snprintf(out, n, "translator %s | %s | %s %s %#x | memory %s | xcfg %016llx", SHADER_TRANSLATOR_ID,
              g_vk.props.deviceName, d.driverName, d.driverInfo, g_vk.props.driverVersion,
              copy ? "copy" : bda ? "placed, pointer" : "placed", (unsigned long long)xcfg_hash(xcfg(copy, bda)));

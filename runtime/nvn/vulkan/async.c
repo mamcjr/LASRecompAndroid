@@ -49,6 +49,7 @@ uint64_t vk_async_frame_cpu_ns(void) { return __atomic_load_n(&last_frame_cpu, _
 
 void kernel_blocking_begin(void);        // kernel.c: core 0 to the game's other threads while a guest thread waits here
 void kernel_blocking_end(void);
+void vk_fp_thread(const char *name);   // device.c: FPCR 0 on this thread (it inherited the game's)
 void vk_execute_now(uint64_t handle);    // exec.c: translate and submit a command list
 void vk_present_now(NvnTexture *t);      // device.c: the window's half of backend_present
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq);
@@ -76,6 +77,7 @@ static uint64_t render_cpu_ns(void) {
 
 static void *render_main(void *arg) {
     (void)arg;
+    vk_fp_thread("vk-render");  // (made from a game thread: its FPCR - device.c vk_fp_host)
     extern void plat_thread_unpin(void);
     plat_thread_unpin();
     // Keep the established ADPF signal by default. CPU-only timing is an explicit experiment:
