@@ -562,6 +562,14 @@ static void tab_display(void) {
                    "actual performance depends on your device and settings. "
                    "60 fps: always 60 - where a frame takes longer, the game runs in slow motion (it can't run above "
                    "60: it would speed up).");
+        if (g_settings.fps_mode == 2)  // (hle/framepace.c fps_mode_now)
+            opt_toggle("30 fps when the phone overheats", &g_settings.thermal_cap, true,
+                       framepace_thermal_capped()
+                           ? "On now: Android says the phone is too hot, so the game runs at 30 fps until it has cooled for 30 "
+                             "seconds, then at 60 again."
+                           : "While Android says the phone is too hot (its thermal status, or the heat it expects in the next "
+                             "seconds), 30 fps instead of a frame rate that jumps as the clocks drop; 60 again once it has "
+                             "cooled for 30 seconds.");
 #else
         opt_choice("Frame rate", &g_settings.fps_mode, fr, 3, 0,
                    "The game runs in steps of a 60 Hz clock: at 60 fps one step per frame, at 30 fps two. Auto: the "

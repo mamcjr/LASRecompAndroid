@@ -770,7 +770,7 @@ NVN(nvnQueuePresentTexture) {
     // exec.c pace_end_counter) only keeps it from stepping back down. The Switch's present holds the next frame for
     // the interval; ours didn't, so a fast frame (Turnip with the render thread, POCO F7 Ultra) fit one vsync and the
     // game went back to 60. Held here only for the fixed 30: Auto stays as it was.
-    if (g_settings.fps_mode == 1 && w->interval >= 2) {
+    if (fps_mode_now() == 1 && w->interval >= 2) {
         extern volatile uint64_t g_vsync_count;  // runtime/hle/vi.c
         static uint64_t last;
         uint64_t due = last + (uint64_t)w->interval;

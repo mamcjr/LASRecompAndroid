@@ -604,6 +604,8 @@ JNIEXPORT void JNICALL Java_com_lasrecomp_LASRecompActivity_nativeDeviceStats(JN
     g_ds.headroom = headroom;
     g_ds.display_hz = display_hz;
     pthread_mutex_unlock(&g_ds_lock);
+    extern void framepace_thermal_sample(int thermal, float headroom);  // (hle/framepace.c: 30 fps while too hot)
+    framepace_thermal_sample(thermal, headroom);
 }
 
 // The display's refresh rate now (from the activity, once a second; 0: not known yet) - vulkan/framegen.c

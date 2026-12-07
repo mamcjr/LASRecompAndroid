@@ -36,6 +36,8 @@ typedef struct {
 #ifdef __ANDROID__
     bool touch_controls;  // on-screen controls while no controller is connected (ui/touch_controls.mm)
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps
+                          // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
+    bool thermal_cap;     // 60 fps drops to 30 while Android says the phone is too hot (hle/framepace.c)
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool frame_gen;       // 60 on the screen from the game's 30: an in-between frame by reprojection (vulkan/framegen.c)
     bool frame_gen_flow;  // ... characters' own movement too, by block matching (experimental; framegen.c build_flow)
@@ -115,6 +117,11 @@ void settings_save(void);
 const char *settings_language(void);
 #ifdef __ANDROID__
 const char *settings_game_language(void);  // settings_language as the game is told it (Chinese: zh-Hans / zh-Hant)
+// The frame rate mode in effect (hle/framepace.c): g_settings.fps_mode, or 1 (30 fps) while the thermal cap holds 60
+// fps down. What the pacer, the present and the resolution go by; the menu shows the setting.
+int fps_mode_now(void);
+bool framepace_thermal_capped(void);
+void framepace_thermal_sample(int thermal, float headroom);  // (once a second, from the activity: platform/android.c)
 #endif
 // That code's name for the menu ("Spanish")
 const char *settings_language_name(void);

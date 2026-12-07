@@ -43,7 +43,7 @@ static void dyn_update(double now, double gpu_ms) {
 #ifdef __ANDROID__
     // (Frame rate 30: its frames take 33.3 ms on target - against 60's budget each one looked slow, and the
     // resolution went down to its floor however much room the GPU had)
-    double budget = g_settings.fps_mode == 1 ? 2.0 : 1.0;
+    double budget = fps_mode_now() == 1 ? 2.0 : 1.0;
     // With the GPU's time (vulkan/device.c: the submissions' timestamps) only a GPU near its limit lowers the
     // resolution: fewer pixels don't help long frames with the GPU idle - a new area's shaders compiling, a slow CPU
     // - which by frame time alone took it down to 0.6 at each new area (issue #3). A GPU time above the frame time

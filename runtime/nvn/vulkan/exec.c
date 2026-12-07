@@ -228,8 +228,8 @@ void vk_pace_frame(void) {
     // A failed trial describes the old workload. Reconsider Auto immediately when the user changes resolution
     // or returns from a fixed FPS mode; otherwise its old exponential backoff can keep the new workload at 30
     // for up to 80 seconds. Keep ordinary hitches from restarting trials (and causing repeated oscillation).
-    bool changed = last_mode != g_settings.fps_mode || last_resolution != g_settings.res_mode;
-    last_mode = g_settings.fps_mode;
+    bool changed = last_mode != fps_mode_now() || last_resolution != g_settings.res_mode;
+    last_mode = fps_mode_now();
     last_resolution = g_settings.res_mode;
     if (changed) {
         memset(over, 0, sizeof over);
@@ -237,9 +237,9 @@ void vk_pace_frame(void) {
         avg = 0;
         slow_since = probe_at = 0;
         probe_wait = 10000000000ull;
-        pace_slow = pace_on && g_settings.fps_mode == 1;
+        pace_slow = pace_on && fps_mode_now() == 1;
         last = 0;  // discard the transition frame's timing, including menu time and resource reallocation
-        LOG("[pace] settings changed: fresh %s pacing history\n", g_settings.fps_mode ? "fixed" : "auto");
+        LOG("[pace] settings changed: fresh %s pacing history\n", fps_mode_now() ? "fixed" : "auto");
     }
 #endif
     uint64_t now = plat_now_ns(), w = g_blocked_ns;
@@ -356,8 +356,8 @@ void vk_pace_frame(void) {
     idx = (idx + 1) % 60;
     if (!pace_on) return;  // (measured and counted all the same: LARECOMP_LOG_PACE, the stats)
 #ifdef __ANDROID__
-    if (g_settings.fps_mode) {  // (Video: Frame rate 30 / 60) fixed: no measuring, no trials
-        bool slow = g_settings.fps_mode == 1;
+    if (fps_mode_now()) {  // (Video: Frame rate 30 / 60; 30 while the phone overheats) fixed: no measuring, no trials
+        bool slow = fps_mode_now() == 1;
         if (slow != pace_slow) LOG("[pace] frame rate set to %d fps\n", slow ? 30 : 60);
         pace_slow = slow;
         return;
@@ -438,7 +438,7 @@ static uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *en
 #ifdef __ANDROID__
     static int fast = -1;
     if (fast < 0) fast = getenv("LARECOMP_FAST_COUNTERS") ? atoi(getenv("LARECOMP_FAST_COUNTERS")) : 0;
-    if ((!pace_slow && pace_on > 0 && (fast || g_settings.fps_mode == 2)) || fast == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
+    if ((!pace_slow && pace_on > 0 && (fast || fps_mode_now() == 2)) || fast == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
         uint64_t max = start_entry[1] + ns_to_gpu_ticks(PACE_FAST_NS);
         return value > max ? max : value;
     }
