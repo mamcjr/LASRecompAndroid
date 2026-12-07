@@ -520,6 +520,18 @@ typedef struct {
     bool scratch;  // staging failed: the writes go to a temporary file outside the save folder, never committed
 } HostFile;
 
+#ifdef __ANDROID__
+// A save being written: the game's writes to a save since its last Commit (0: none). The app in the background holds
+// the game at its next present only once that save is committed (nvn/objects.c nvn_background). A save not committed
+// within 20 s doesn't hold it up longer.
+static uint64_t save_dirty_ns;  // (__atomic_*)
+static void save_dirty(void) { __atomic_store_n(&save_dirty_ns, plat_now_ns() | 1, __ATOMIC_RELAXED); }
+bool fs_save_pending(void) {
+    uint64_t t = __atomic_load_n(&save_dirty_ns, __ATOMIC_RELAXED);
+    return t && plat_now_ns() - t < 20000000000ull;
+}
+#endif
+
 // Saving failed: say so loudly in the log, and once per run in a dialog (the game itself still says "Game saved").
 static void save_failed(HostFs *fs, const char *what, const char *path, int error) {
     LOG("[save] SAVE FAILED: %s %s (%s) - not saved, the last committed save is kept\n", what, path,
@@ -681,6 +693,9 @@ static void commit(HostFs *fs) {
         } else LOG("[save] committed %s\n", path);
     }
     fs->npending = 0;
+#ifdef __ANDROID__
+    if (fs->journaled) __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);  // (the save written: see fs_save_pending)
+#endif
 }
 // Recover pairs before dropping abandoned working copies: deleting the data copy first would make an
 // uncommitted sidecar look committed. No format change: existing .flagsx files still contain just flag bytes.
@@ -770,6 +785,9 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (strstr(f->path, "savedata"))
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
         int error = 0;
+#ifdef __ANDROID__
+        if (f->fs) save_dirty();
+#endif
         for (int64_t done = 0; done < size;) {  // (a short write goes on from where it stopped)
             ssize_t n = pwrite(f->fd, (void *)(uintptr_t)(a->addr + done), (size_t)(size - done), off + done);
             if (n < 0 && errno == EINTR) continue;
@@ -789,6 +807,9 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (fsync(f->fd) && f->fs) file_failed(f, "flush", errno);
         break;
     case 3:  // SetSize
+#ifdef __ANDROID__
+        if (f->fs) save_dirty();
+#endif
         if (!ftruncate(f->fd, IN(int64_t, 0))) break;
         if (f->fs) file_failed(f, "resize", errno);
         else resp->result = errno_result();
