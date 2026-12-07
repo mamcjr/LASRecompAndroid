@@ -192,6 +192,21 @@ static bool compat_ok(VkPhysicalDevice pd, uint32_t api) {
 }
 
 static bool env_on(const char *name) { const char *v = getenv(name); return v && atoi(v); }
+#ifdef __ANDROID__
+// The major version in Mali's driver info ("v1.r49p1-..." gives 49), -1 when there is none
+static int arm_driver_major(const char *info) {
+    for (const char *p = info; *p; p++) {
+        if (*p != 'r' || p[1] < '0' || p[1] > '9' || (p > info && ((p[-1] >= '0' && p[-1] <= '9') ||
+            (p[-1] >= 'a' && p[-1] <= 'z') || (p[-1] >= 'A' && p[-1] <= 'Z'))))
+            continue;
+        int v = 0;
+        const char *q = p + 1;
+        for (; *q >= '0' && *q <= '9'; q++) if (v < 100000) v = v * 10 + (*q - '0');
+        if (*q == 'p' && q[1] >= '0' && q[1] <= '9') return v;
+    }
+    return -1;
+}
+#endif
 
 // ---- synchronization2 without it (Mali's older drivers): Vulkan 1.0's barriers, submissions and timestamps. The
 // stage / access bits below 32 are 1.0's own; the split-up ones above map to the 1.0 bit they came from.
@@ -854,16 +869,23 @@ static void create_device(void) {
     g_vk.eds = (g_vk.api >= VK_API_VERSION_1_3 || (cg[CG_EDS] && q_eds.extendedDynamicState && q_eds2.extendedDynamicState2)) && !no_eds;
     if (!g_vk.sync2) LOG("[vk] no synchronization2%s: Vulkan 1.0 barriers and submissions\n", no_s2 ? " (LARECOMP_NO_SYNC2)" : "");
     if (!g_vk.eds) LOG("[vk] no extended dynamic state%s: states baked into pipelines\n", no_eds ? " (LARECOMP_NO_EDS)" : "");
-    // No dynamic rendering (Mali's older drivers: issue #2): classic render passes (rpcompat.c).
-    // LARECOMP_NO_DYNAMIC_RENDERING=1 (test): that path on any driver.
-    g_vk.dyn_render = h13.dynamicRendering && !no_dr;
-    if (!g_vk.dyn_render) LOG("[vk] no dynamic rendering%s: render passes and framebuffers\n",
-                              h13.dynamicRendering ? " (LARECOMP_NO_DYNAMIC_RENDERING)" : "");
     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                               .pNext = driver_props ? &driver : NULL};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &properties);
     if (!driver_props) snprintf(driver.driverName, sizeof driver.driverName, "unknown");
+    // No dynamic rendering (Mali's older drivers: issue #2): classic render passes (rpcompat.c).
+    // LARECOMP_NO_DYNAMIC_RENDERING=1 (test): that path on any driver.
+    // Mali's driver r49 and later: classic render passes too, by default (from my other ports): its
+    // vkCmdBeginRendering maps and unmaps memory at every pass, render passes don't.
+    // LARECOMP_NO_DYNAMIC_RENDERING=0: dynamic rendering there anyway.
+    const char *dr_env = getenv("LARECOMP_NO_DYNAMIC_RENDERING");
+    bool mali_rp = driver_props && driver.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
+                   arm_driver_major(driver.driverInfo) >= 49 && !(dr_env && *dr_env && !atoi(dr_env));
+    g_vk.dyn_render = h13.dynamicRendering && !no_dr && !mali_rp;
+    if (!g_vk.dyn_render) LOG("[vk] no dynamic rendering%s: render passes and framebuffers\n",
+                              !h13.dynamicRendering ? "" : no_dr ? " (LARECOMP_NO_DYNAMIC_RENDERING)" :
+                              " (Mali's driver r49 or later: render passes by default)");
     LOG("[vk-cap] gpu %s vendor %#x device %#x api %u.%u.%u driver-id %u name %s info %s\n",
         g_vk.props.deviceName, g_vk.props.vendorID, g_vk.props.deviceID, VK_API_VERSION_MAJOR(g_vk.props.apiVersion),
         VK_API_VERSION_MINOR(g_vk.props.apiVersion), VK_API_VERSION_PATCH(g_vk.props.apiVersion),
