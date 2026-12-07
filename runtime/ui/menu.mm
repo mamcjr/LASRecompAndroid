@@ -1006,7 +1006,7 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, in_game || (i != 2 && i != 4 && i != 5)};
     }
 #ifdef __ANDROID__
-    // Touch navigation uses large category rows. The existing tab ids remain valid for controllers and test hooks.
+    // The island menu keeps every category in a scrollable rail, with the selected page visible beside it.
     if (g_tab_request_ext >= 0) { g_tab_request = g_tab_request_ext; g_tab_request_ext = -1; }
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab_request && tabs[i].on) g_tab = tabs[i].id;
     bool available = false;
@@ -1027,16 +1027,15 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(14 * scale, 14 * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 26 * scale);
     float height = fmaxf(1, ImGui::GetContentRegionAvail().y - 86 * scale);
-    float rail = fminf(ImGui::GetContentRegionAvail().x * 0.3f, 280 * scale);
+    float rail = fminf(ImGui::GetContentRegionAvail().x * 0.29f, 280 * scale);
     // (NavFlattened, the rail and the page: a controller's d-pad moves straight between them - as separate child
     // windows each had to be entered with A and left with B)
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.14f, 0.13f, 0.96f));
     ImGui::BeginChild("##categories", ImVec2(rail, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened);
+    ImGui::PopStyleColor();
     ui_touch_scroll();
-    static bool more;
-    static int last_touch_tab = -99;
-    for (int i = 0; i < ntabs; i++) if (last_touch_tab != g_tab && tabs[i].id == g_tab && tabs[i].id > 1 && tabs[i].id != 8 && tabs[i].id != 10) more = true;
-    last_touch_tab = g_tab;
-    const int primary[] = {0, 1, 8, 10, -1};
+    ImGui::TextColored(settings_title_color(), "%s", tr("Categories"));
+    ImGui::Separator();
     if (g_focus_tab == -1 && !prelaunch) g_focus_tab = -100;  // (in game there's no Saves & files: the open category)
     auto category = [&](int id) {
         for (int i = 0; i < ntabs; i++) if (tabs[i].id == id) {
@@ -1048,7 +1047,12 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 if (g_last_pad.load()) ImGui::SetNavCursorVisible(true);  // (opened with the controller: show where)
                 g_focus_tab = -99;
             }
-            bool picked = ImGui::Selectable(name, g_tab == id, 0, ImVec2(0, 64 * scale));
+            ImVec2 at = ImGui::GetCursorScreenPos();
+            bool picked = ImGui::Selectable(name, g_tab == id, 0, ImVec2(0, 58 * scale));
+            if (g_tab == id) {
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(at.x, at.y + 7 * scale),
+                    ImVec2(at.x + 4 * scale, at.y + 51 * scale), IM_COL32(239, 207, 137, 255), 2 * scale);
+            }
             if (ImGui::IsItemFocused()) { extern void ui_log_nav(const char *); ui_log_nav(t.name); }
             if (picked) {
                 g_tab = id;
@@ -1057,24 +1061,26 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             ImGui::EndDisabled();
         }
     };
-    for (int id : primary) category(id);
-    if (ImGui::Selectable(tr(more ? "Less options" : "More options"), false, 0, ImVec2(0, 64 * scale))) more = !more;
-    if (more) for (int i = 0; i < ntabs; i++) {
-        int id = tabs[i].id;
-        if (id != -1 && id != 0 && id != 1 && id != 8 && id != 10) category(id);
-    }
+    for (int i = 0; i < ntabs; i++) category(tabs[i].id);
     ImGui::EndChild();
     ImGui::SameLine();
     ImGui::BeginChild("##touchpage", ImVec2(0, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
     ui_touch_scroll();
+    for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) {
+        ImGui::TextColored(settings_title_color(), "%s", tr(g_tab == -1 ? "Saves & files" : tabs[i].name));
+        ImGui::Separator();
+        break;
+    }
     ImGui::PushID(g_tab);
     settings_page(g_tab, scale, in_game, prelaunch);
     ImGui::PopID();
     ImGui::EndChild();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.34f, 0.27f, 1));
     if (ImGui::Button(tr(prelaunch ? "Back to start" : "Back to game"), ImVec2(-1, 64 * scale))) {
         if (prelaunch) g_touch_settings_back = true;
         else set_open(false);
     }
+    ImGui::PopStyleColor();
     ImGui::PopStyleVar(3);
     g_tab_request = -2;
     opt_focus_first(false);

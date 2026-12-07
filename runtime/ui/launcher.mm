@@ -1317,6 +1317,48 @@ static void sparkle(ImDrawList *dl, ImVec2 c, float r, float k, float spin) {
 static bool menu_item(const char *label, bool enabled, bool *hovered = NULL, const char *split = NULL, ImU32 col2 = 0,
                       const char *split_end = NULL) {
     if (!split) label = tr(label);
+#ifdef __ANDROID__
+    {
+    // The home screen uses the same large, readable actions as the other Android ports.
+    // Keep the label's origin unchanged: the version arrows and controller navigation use it.
+    float s = ImGui::GetIO().DisplaySize.y / 720.0f;
+    ImGui::PushFont(g_font_small);
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    float w = fminf(430 * s, ImGui::GetContentRegionAvail().x - 22 * s), h = 69 * s;
+    ImGui::PushID(label, split ? split : label + strlen(label));
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
+    bool clicked = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    ImGui::PopStyleColor();
+    bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    if (hovered) *hovered = hot;
+    bool primary = split || !strcmp(label, tr("PLAY"));
+    const char *desc = primary ? tr("Start the game") :
+                       !strcmp(label, tr("SETTINGS")) ? tr("Picture, audio, controls and files") :
+                       !strcmp(label, tr("SET UP GAME FILES")) ? tr("Select and prepare your game files") : tr("Close the app");
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImVec2 a(at.x - 17 * s, at.y), b(at.x + w, at.y + h - 5 * s);
+    ImU32 fill = primary ? IM_COL32(238, 215, 153, enabled ? 246 : 110) :
+                    hot ? IM_COL32(36, 83, 65, 246) : IM_COL32(12, 48, 40, 222);
+    ImU32 border = hot ? IM_COL32(255, 232, 173, 235) : IM_COL32(214, 194, 135, primary ? 185 : 90);
+    dl->AddRectFilled(a, b, fill, 11 * s);
+    dl->AddRect(a, b, border, 11 * s, 0, fmaxf(1, s));
+    if (hot) dl->AddRect(a, b, IM_COL32(255, 248, 207, 180), 11 * s, 0, 2 * s);
+    ImU32 fg = primary ? IM_COL32(35, 54, 42, enabled ? 255 : 150) : IM_COL32(248, 243, 221, enabled ? 255 : 130);
+    ImU32 sub = primary ? IM_COL32(69, 85, 61, enabled ? 255 : 130) : IM_COL32(179, 208, 178, enabled ? 255 : 120);
+    float fs = ImGui::GetFontSize(), ty = at.y + 6 * s;
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(at.x, ty), fg, label);
+    dl->AddText(ImGui::GetFont(), fs * 0.60f, ImVec2(at.x, ty + fs + 1 * s), sub, desc);
+    float ax = b.x - 21 * s, ay = at.y + 30 * s;
+    dl->AddLine(ImVec2(ax - 10 * s, ay), ImVec2(ax + 3 * s, ay), fg, 2 * s);
+    dl->AddLine(ImVec2(ax - 3 * s, ay - 6 * s), ImVec2(ax + 3 * s, ay), fg, 2 * s);
+    dl->AddLine(ImVec2(ax - 3 * s, ay + 6 * s), ImVec2(ax + 3 * s, ay), fg, 2 * s);
+    ImGui::PopFont();
+    return clicked;
+    }
+#endif
     ImGui::PushFont(g_menu_small ? g_font_small : g_font_menu);
     ImGui::BeginDisabled(!enabled);
     ImVec2 at = ImGui::GetCursorScreenPos();
@@ -1961,6 +2003,18 @@ extern "C" void launcher_run(const char *root) {
                                             IM_COL32(12, 20, 24, 255), IM_COL32(8, 12, 16, 255));
             }
             {  // a shadow banner fading in from the left behind the menu, and one from the right behind the version
+#ifdef __ANDROID__
+                // The bright island art stays visible at the right; the left becomes a quiet, readable hero panel.
+                const float stops[][2] = {{0.0f, 245}, {0.30f, 235}, {0.52f, 160}, {0.72f, 45}, {1.0f, 0}};
+                for (int i = 0; i < 4; i++) {
+                    ImU32 a = IM_COL32(8, 35, 29, (int)stops[i][1]);
+                    ImU32 b = IM_COL32(8, 35, 29, (int)stops[i + 1][1]);
+                    bg->AddRectFilledMultiColor(ImVec2(ds.x * stops[i][0], 0), ImVec2(ds.x * stops[i + 1][0], ds.y), a, b, b, a);
+                }
+                bg->AddRectFilledMultiColor(ImVec2(0, ds.y * 0.77f), ds,
+                                            IM_COL32(9, 38, 30, 0), IM_COL32(9, 38, 30, 0),
+                                            IM_COL32(9, 38, 30, 220), IM_COL32(9, 38, 30, 220));
+#else
                 const float stops[][2] = {{0.0f, 225}, {0.3f, 215}, {0.44f, 165}, {0.55f, 95}, {0.64f, 35}, {0.74f, 0}};
                 for (int i = 0; i + 1 < (int)(sizeof stops / sizeof stops[0]); i++) {
                     ImU32 a = IM_COL32(6, 10, 34, (int)stops[i][1]), b = IM_COL32(6, 10, 34, (int)stops[i + 1][1]);
@@ -1971,6 +2025,7 @@ extern "C" void launcher_run(const char *root) {
                 bg->AddRectFilledMultiColor(ImVec2(x0r, y0), ImVec2(ds.x, y1), c0, c0, c1, c0);  // (feathered top)
                 bg->AddRectFilledMultiColor(ImVec2(x0r, y1), ImVec2(ds.x, y2), c0, c1, c1, c0);
                 bg->AddRectFilledMultiColor(ImVec2(x0r, y2), ImVec2(ds.x, y3), c0, c1, c0, c0);  // (feathered bottom)
+#endif
             }
 
             ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -1981,15 +2036,35 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetScrollX(0);  // (the start screen never scrolls; a long seed name or a stray nav move mustn't shift it)
             ImGui::SetScrollY(0);
             float x0 = 90 * s;
-            ImGui::SetCursorPos(ImVec2(x0, 120 * s));
+#ifdef __ANDROID__
+            x0 = 55 * s;
+#endif
+            ImGui::SetCursorPos(ImVec2(x0,
+#ifdef __ANDROID__
+                                        53 * s
+#else
+                                        120 * s
+#endif
+                                        ));
             ImGui::PushFont(g_font_title);
+#ifdef __ANDROID__
+            ImGui::SetWindowFontScale(0.76f);
+#endif
             if (page == MAIN) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
                 const char *t = "LAS Recompiled";
                 ImVec2 p = ImGui::GetCursorScreenPos();
+#ifdef __ANDROID__
+                text_fx(ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(), p, IM_COL32(255, 242, 195, 255),
+                        IM_COL32(230, 190, 103, 255), t, 2 * s);
+#else
                 text_fx(ImGui::GetWindowDrawList(), ImGui::GetFont(), ImGui::GetFontSize(), p, IM_COL32(255, 232, 120, 255),
                         IM_COL32(255, 138, 48, 255), t, 3 * s);
+#endif
                 ImGui::Dummy(ImGui::CalcTextSize(t));
             }
+#ifdef __ANDROID__
+            ImGui::SetWindowFontScale(1.0f);
+#endif
             ImGui::PopFont();
 #ifdef __ANDROID__
             if (page == MAIN) {  // "Android" under the title, after the Android robot's head (Google, CC BY 3.0), in its green
@@ -2022,7 +2097,24 @@ extern "C" void launcher_run(const char *root) {
                 ImGui::PopFont();
             }
 #endif
-            ImGui::SetCursorPos(ImVec2(x0, 285 * s));
+            if (page == MAIN) {
+#ifdef __ANDROID__
+                ImDrawList *dl = ImGui::GetWindowDrawList();
+                ImVec2 origin = ImGui::GetWindowPos();
+                dl->AddText(g_font_small, 14 * s, ImVec2(origin.x + x0, origin.y + 30 * s),
+                            IM_COL32(239, 212, 149, 255), "THE LEGEND OF ZELDA");
+                dl->AddLine(ImVec2(origin.x + x0, origin.y + 200 * s),
+                            ImVec2(origin.x + x0 + 405 * s, origin.y + 200 * s),
+                            IM_COL32(227, 206, 153, 140), 1.5f * s);
+#endif
+            }
+            ImGui::SetCursorPos(ImVec2(x0,
+#ifdef __ANDROID__
+                                        225 * s
+#else
+                                        285 * s
+#endif
+                                        ));
             // typing in a text field / the on-screen keyboard (osk.h): B / Esc are for it, not "back" (from the frame
             // before too, so the Esc that ends the typing doesn't also leave the page)
             static bool typed_before;
@@ -2032,11 +2124,18 @@ extern "C" void launcher_run(const char *root) {
                 {  // the four items close together, the block anchored where QUIT always was (the gap to the status
                    // line stays)
                     ImGui::PushFont(g_font_menu);
+#ifndef __ANDROID__
                     float h = ImGui::CalcTextSize("A").y, sp = ImGui::GetStyle().ItemSpacing.y;
+#endif
                     ImGui::PopFont();
+#ifdef __ANDROID__
+                    g_menu_gap = 0;
+                    ImGui::SetCursorPosY(225 * s);
+#else
                     auto pitch = [&](float gap) { return h + 6 + gap * h + (gap >= 0 ? 2 : 1) * sp; };
                     g_menu_gap = -0.18f;
                     ImGui::SetCursorPosY(285 * s + 3 * pitch(0.35f) - 3 * pitch(g_menu_gap));
+#endif
                 }
 #ifndef __ANDROID__
                 bool hov = false;
@@ -2097,7 +2196,7 @@ extern "C" void launcher_run(const char *root) {
                 int arrow = 0;
                 bool hov = false;
                 if (multi) {
-                    ImGui::PushFont(g_font_menu);
+                    ImGui::PushFont(g_font_small);
                     ImVec2 at = ImGui::GetCursorScreenPos();
                     const char *lt = strstr(vlabel, "\xe2\x80\xb9"), *rt = strstr(vlabel, "\xe2\x80\xba");
                     float h = ImGui::CalcTextSize(vlabel).y, pad = h * 0.45f;  // (a finger: more room than a mouse)
@@ -2138,7 +2237,13 @@ extern "C" void launcher_run(const char *root) {
                                                      //  "Vanilla" vanilla cream; the arrows stay white)
 #endif
                 if (status.empty()) {  // PLAY twinkles now and then while the game is ready
-                    ImGui::PushFont(g_font_menu);
+                    ImGui::PushFont(
+#ifdef __ANDROID__
+                        g_font_small
+#else
+                        g_font_menu
+#endif
+                    );
                     float w = ImGui::CalcTextSize(tr("PLAY")).x, h = ImGui::CalcTextSize(tr("PLAY")).y;
                     ImGui::PopFont();
                     float t = (float)ImGui::GetTime(), ph = fmodf(t, 3.6f), ph2 = fmodf(t + 0.45f, 3.6f);
@@ -2271,6 +2376,9 @@ extern "C" void launcher_run(const char *root) {
             } else {
                 // SETUP: the game files, in a window like Settings (option rows: runtime/ui/option_rows.h) - choose the
                 // folder with the game files, set up; once set up, delete. Each row's explanation on the right.
+#ifdef __ANDROID__
+                SettingsThemeScope setup_theme;
+#endif
                 float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
                                                           ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
@@ -2282,9 +2390,12 @@ extern "C" void launcher_run(const char *root) {
                 ImGui::BeginChild("##setup", ImVec2(w, h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
                 ImGui::PopStyleVar(2);
                 ImGui::PopStyleColor();
+#ifdef __ANDROID__
+                settings_theme_frame(sc);
+#endif
                 ImGui::PushFont(g_font_small);
                 ImGui::PushFont(g_font_menu);
-                ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", tr("Game Files"));
+                ImGui::TextColored(settings_title_color(), "%s", tr("Game Files"));
                 ImGui::PopFont();
                 bool back = false;
                 if (!busy) {  // close: the drawn X in the corner, as Settings (B / Esc too)

@@ -1,6 +1,6 @@
 # Android touch settings
 
-Android settings now use a category rail with Video, Audio, Controls and Saves & files (before launch). More options exposes the remaining pages, preserving their existing availability rules. Both the launcher and the in-game settings use the same category/page dispatcher. The desktop keeps its tab bar and two-pane option pages.
+Android settings now use a scrollable category rail that shows every available page, preserving their existing availability rules. The selected page has a gold edge on a green background. Both the launcher and the in-game settings use the same category/page dispatcher. The desktop keeps its tab bar and two-pane option pages. For the current colors, artwork and layout handoff, see [ANDROID-UI-THEME.md](ANDROID-UI-THEME.md).
 
 Android option pages use full-width controls with inline descriptions, larger dropdown entries, native checkboxes and numeric sliders. The touch-controls layout editor also uses full-width actions and sliders. A persistent Back to start / Back to game button sits below the scrolling content. The settings window uses 94% of the screen width.
 
