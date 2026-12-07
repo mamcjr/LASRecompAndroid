@@ -134,11 +134,21 @@ static uint64_t push(int type, uint64_t a, void *p) {
 }
 
 // Until the render thread has finished request `id` (0: nothing to wait for).
+// Both waits hand core 0 to the game's other threads while they wait (kernel_blocking_begin, as push's queue-full wait
+// does): a texture destroyed or registered drains the queue on the game's thread, and with core 0 kept, a core-0 thread
+// whose sleep ended waited behind it for the render thread's whole backlog (BOTWRecomp 1a6b7f5d: a 100 ms sleep 10 s
+// long). Only when there is something to wait for.
 void vk_async_wait_id(uint64_t id) {
     if (!id || !started || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
+    bool done = q_done >= id;
+    pthread_mutex_unlock(&q_lock);
+    if (done) return;
+    kernel_blocking_begin();
+    pthread_mutex_lock(&q_lock);
     while (q_done < id) pthread_cond_wait(&q_less, &q_lock);
     pthread_mutex_unlock(&q_lock);
+    kernel_blocking_end();
 }
 
 // Until every request queued so far has run (the render thread is idle after it).
@@ -146,8 +156,14 @@ void vk_async_drain(void) {
     if (!started || vk_async_is_render_thread()) return;
     pthread_mutex_lock(&q_lock);
     uint64_t id = q_tail;
+    bool done = q_done >= id;
+    pthread_mutex_unlock(&q_lock);
+    if (done) return;
+    kernel_blocking_begin();
+    pthread_mutex_lock(&q_lock);
     while (q_done < id) pthread_cond_wait(&q_less, &q_lock);
     pthread_mutex_unlock(&q_lock);
+    kernel_blocking_end();
 }
 
 // A drain that holds: until vk_async_release, no other thread queues a request, so the render thread stays idle while
