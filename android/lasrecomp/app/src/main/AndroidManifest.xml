@@ -21,6 +21,7 @@
 
     <application
         android:label="LAS Recomp"
+        android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
