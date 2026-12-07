@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <sys/ucontext.h>
 #include <time.h>
 #include <unistd.h>
@@ -181,7 +182,22 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
             return false;
         }
         g_guest_lo = base;
+        const char *app = getenv("LARECOMP_APP");  // (the activity: version, versionCode, phone, Android)
+        if (app && *app) fprintf(stderr, "LAS Recomp %s\n", app);
         fprintf(stderr, "[android] guest window %#llx-%#llx\n", (unsigned long long)base, (unsigned long long)(base + hi - lo));
+        const char *last = getenv("LARECOMP_LAST_EXIT");  // (the activity: ApplicationExitInfo)
+        if (last && *last) fprintf(stderr, "[android] the last run ended: %s\n", last);
+        const char *boot = getenv("LARECOMP_BOOT_STATE");
+        if (boot && *boot) fprintf(stderr, "[android] %s\n", boot);
+        const char *boot_props[] = {"ro.boot.bootreason", "sys.boot.reason"};
+        for (unsigned i = 0; i < sizeof boot_props / sizeof *boot_props; i++) {
+            char value[PROP_VALUE_MAX] = "";
+            if (__system_property_get(boot_props[i], value) > 0) fprintf(stderr, "[android] %s: %s\n", boot_props[i], value);
+        }
+        // The crash report from here on, not only once the game's threads run: a custom driver that crashes in the first
+        // frames, before the game loaded, left a log that just stopped (BOTWRecomp ed930d4f). (Process-wide; the game's
+        // threads install it again for their own signal stacks.)
+        plat_crash_handler_install();
         return true;
     }
     void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE,
@@ -551,6 +567,15 @@ void plat_terminate(void) { _exit(0); }
 // the battery or most thermal sensors in /sys).
 static pthread_mutex_t g_ds_lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatDeviceStats g_ds = {.batt_temp_c = -1, .batt_pct = -1, .thermal = -1, .headroom = -1};
+
+// Android's memory warnings (LASRecompActivity.onTrimMemory), in the log
+JNIEXPORT void JNICALL Java_com_lasrecomp_LASRecompActivity_nativeMemoryPressure(
+        JNIEnv *env, jclass cls, jint level, jlong available, jlong total, jlong threshold, jboolean low, jint pss) {
+    (void)env; (void)cls;
+    LOG("[android] memory pressure level %d: available %llu MB / %llu MB, low threshold %llu MB, low %d, process PSS %d MB\n",
+        level, (unsigned long long)available >> 20, (unsigned long long)total >> 20,
+        (unsigned long long)threshold >> 20, low != 0, pss / 1024);
+}
 
 JNIEXPORT void JNICALL Java_com_lasrecomp_LASRecompActivity_nativeDeviceStats(JNIEnv *env, jclass cls, jfloat batt_temp_c,
                                                                             jfloat batt_pct, jfloat watts, jint thermal,

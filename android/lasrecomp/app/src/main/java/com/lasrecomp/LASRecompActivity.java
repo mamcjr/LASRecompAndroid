@@ -119,6 +119,9 @@ public class LASRecompActivity extends SDLActivity {
             copyIfChanged(new File(games, "lasgame.so"), new File(res, "lasgame.so"));
             copyIfChanged(new File(games, "lasgame.so.id"), new File(res, "lasgame.so.id"));
             setenv("LARECOMP_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
+            setenv("LARECOMP_APP", appLine());
+            setenv("LARECOMP_LAST_EXIT", lastExit());
+            setenv("LARECOMP_BOOT_STATE", bootState());
             File gen = new File(getFilesDir(), "gen");
             unpackGen(gen);
             setenv("LARECOMP_GEN_DIR", gen.getAbsolutePath());
@@ -1021,6 +1024,81 @@ public class LASRecompActivity extends SDLActivity {
             copy(in, dst);
         }
         Log.i(TAG, "copied " + src + " -> " + dst);
+    }
+
+    // ---- for the log (runtime/platform/android.c plat_reserve_guest prints these first; from BOTWRecomp)
+    // Which build wrote it, on what ("0.5.12 (versionCode 28), Xiaomi 25053PC47G, Android 16 (API 36)"): the reports'
+    // logs couldn't be told apart by version.
+    private String appLine() {
+        String v = "?";
+        try {
+            android.content.pm.PackageInfo p = getPackageManager().getPackageInfo(getPackageName(), 0);
+            v = p.versionName + " (versionCode " + p.getLongVersionCode() + ")";
+        } catch (Exception ignored) {
+        }
+        return v + ", " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + ", Android "
+                + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")";
+    }
+
+    // How the run before ended, as Android recorded it (ApplicationExitInfo): a kill by the low memory killer, the
+    // system or the vendor's power manager leaves no crash report of ours.
+    private static final String[] EXIT_REASONS = {"unknown", "exit self", "signaled", "low memory", "crash", "native crash",
+            "not responding", "initialization failure", "permission change", "excessive resource usage", "user requested",
+            "user stopped", "dependency died", "other", "freezer", "package state change", "package updated"};
+    static int lastExitReason = -1;  // (its reason code; -1 none)
+
+    private String lastExit() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            List<android.app.ApplicationExitInfo> l = am.getHistoricalProcessExitReasons(getPackageName(), 0, 1);
+            if (l.isEmpty()) return "";
+            android.app.ApplicationExitInfo e = l.get(0);
+            int r = e.getReason();
+            lastExitReason = r;
+            return String.format(java.util.Locale.ROOT, "%s (reason %d, status %d) at %tF %<tT, pss %d MB, rss %d MB: %s",
+                    r >= 0 && r < EXIT_REASONS.length ? EXIT_REASONS[r] : "?", r, e.getStatus(), e.getTimestamp(),
+                    e.getPss() / 1024, e.getRss() / 1024, e.getDescription());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // A reboot of the phone leaves no crash report either: the system's boot count against the one the run before saw
+    // (once per process, so an activity recreated isn't taken for a new session).
+    private static String bootState;
+    private synchronized String bootState() {
+        if (bootState != null) return bootState;
+        int current = -1;
+        try {
+            current = android.provider.Settings.Global.getInt(getContentResolver(), android.provider.Settings.Global.BOOT_COUNT, -1);
+        } catch (Exception ignored) {  // (some firmware keeps the counter to itself)
+        }
+        android.content.SharedPreferences p = getSharedPreferences("crash_diagnostics", MODE_PRIVATE);
+        int previous = p.getInt("boot_count", -1);
+        bootState = "boot count " + current + ", previous session " + previous + ", uptime "
+                + android.os.SystemClock.elapsedRealtime() / 1000 + " s; "
+                + (current >= 0 && previous >= 0 ? (current > previous ? "system rebooted between sessions"
+                   : current == previous ? "same system boot" : "boot counter reset") : "reboot status unknown");
+        p.edit().putInt("boot_count", current).apply();
+        return bootState;
+    }
+
+    // Android's memory warnings, in the log (a low memory kill later is then no surprise).
+    private static native void nativeMemoryPressure(int level, long available, long total, long threshold, boolean low, int pss);
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo info = new android.app.ActivityManager.MemoryInfo();
+            am.getMemoryInfo(info);
+            android.os.Debug.MemoryInfo process = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(process);
+            nativeMemoryPressure(level, info.availMem, info.totalMem, info.threshold, info.lowMemory, process.getTotalPss());
+        } catch (Exception | UnsatisfiedLinkError e) {
+            Log.w(TAG, "memory pressure level " + level + " (details unavailable)");
+        }
     }
 
     private static void setenv(String name, String value) throws ErrnoException {
