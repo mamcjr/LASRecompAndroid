@@ -171,6 +171,24 @@ static void recompute_pad(void) {
     pad_ly = -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
     pad_rx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
     pad_ry = -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+#ifdef __ANDROID__
+    // Controls > Controller's dead zone (from my other ports): each stick's position inside it is centre, and past it
+    // the travel is stretched back to full (round: a diagonal keeps its angle), so a worn stick's drift doesn't walk
+    // Link or turn the camera; and the anti dead zone: past the dead zone the stick starts at that share of the travel
+    // instead of 0, for a game that ignores small movements. The controller's sticks only: the touch stick keeps its own.
+    if (g_settings.stick_deadzone > 0 || g_settings.stick_anti_deadzone > 0) {
+        int32_t ax[4] = {pad_lx, pad_ly, pad_rx, pad_ry};
+        float dz = g_settings.stick_deadzone, adz = g_settings.stick_anti_deadzone;
+        for (int s = 0; s < 2; s++) {
+            float x = ax[2 * s] / 32767.0f, y = ax[2 * s + 1] / 32767.0f, m = sqrtf(x * x + y * y);
+            float t = m <= dz ? 0 : fminf((m - dz) / (1 - dz), 1);
+            if (t > 0 && adz > 0) t = adz + t * (1 - adz);
+            float k = m > 0 ? t / m : 0;
+            ax[2 * s] = (int32_t)(x * k * 32767), ax[2 * s + 1] = (int32_t)(y * k * 32767);
+        }
+        pad_lx = ax[0], pad_ly = ax[1], pad_rx = ax[2], pad_ry = ax[3];
+    }
+#endif
     {   // LARECOMP_LOG_PAD=1: the left stick too, when it moves by more than ~1/8
         static int log_axes = -1;
         static int32_t llx, lly;

@@ -38,6 +38,10 @@ typedef struct {
     int fps_mode;         // 0: the game's own choice (30 / 60, the frame pacer), 1: 30 fps, 2: 60 fps
                           // (what runs: fps_mode_now - 30 while the phone overheats, thermal_cap)
     bool thermal_cap;     // 60 fps drops to 30 while Android says the phone is too hot (hle/framepace.c)
+    float stick_deadzone;       // a controller's sticks: a round dead zone (share of the travel, 0-0.4), rescaled past it
+                                // (hle/input.c), for worn sticks that drift; 0: the game's own only
+    float stick_anti_deadzone;  // 0-0.3: past the dead zone a controller's stick reads at least this much, for a game
+                                // that ignores small stick movements; 0: off
     bool shader_int32;    // shader address math in 32-bit words even where the driver offers 64-bit (vulkan/exec.c)
     bool frame_gen;       // 60 on the screen from the game's 30: an in-between frame by reprojection (vulkan/framegen.c)
     bool frame_gen_flow;  // ... characters' own movement too, by block matching (experimental; framegen.c build_flow)

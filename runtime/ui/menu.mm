@@ -775,6 +775,23 @@ static void tab_about(void) {
         hint("Some controllers don't show their motors to Android, and handhelds' built-in controls vibrate through the "
              "device's motor: this plays the rumble there instead (touch play too).");
     }
+    {   // (hle/input.c recompute_pad: the controller's sticks; the touch stick keeps its own)
+        static const char *const dzn[] = {"Off", "5%", "10%", "15%", "20%", "25%", "30%", "40%"};
+        static const int dzv[] = {0, 5, 10, 15, 20, 25, 30, 40};
+        int i = 0, v = (int)lroundf(g_settings.stick_deadzone * 100);
+        for (int j = 0; j < 8; j++)
+            if (abs(dzv[j] - v) < abs(dzv[i] - v)) i = j;
+        if (choice("Stick dead zone", &i, dzn, 8)) g_settings.stick_deadzone = dzv[i] / 100.0f;
+        hint("A stick held this close to the centre counts as centred, for worn sticks that move Link or the camera on "
+             "their own (drift). Off: only the game's own.");
+        static const char *const adn[] = {"Off", "5%", "10%", "15%", "20%", "25%", "30%"};
+        i = 0, v = (int)lroundf(g_settings.stick_anti_deadzone * 100);
+        for (int j = 0; j < 7; j++)
+            if (abs(j * 5 - v) < abs(i * 5 - v)) i = j;
+        if (choice("Stick anti dead zone", &i, adn, 7)) g_settings.stick_anti_deadzone = i * 5 / 100.0f;
+        hint("For games that ignore small stick movements: a controller's stick that moves past its dead zone starts at "
+             "this much of its travel instead of at nothing. Off: the stick reads as it is. Not used by the touch stick.");
+    }
     ImGui::Spacing();
 #endif
     header("Button prompts");

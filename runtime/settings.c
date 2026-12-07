@@ -202,6 +202,13 @@ void settings_load(void) {
         else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val) < 25 || atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "rumble_phone")) g_settings.rumble_phone = atoi(val) != 0;
         else if (!strcmp(key, "thermal_cap")) g_settings.thermal_cap = atoi(val) != 0;
+        else if (!strcmp(key, "stick_deadzone")) {
+            float v = (float)atof(val);
+            g_settings.stick_deadzone = v > 0 ? v < 0.4f ? v : 0.4f : 0;
+        } else if (!strcmp(key, "stick_anti_deadzone")) {
+            float v = (float)atof(val);
+            g_settings.stick_anti_deadzone = v > 0 ? v < 0.3f ? v : 0.3f : 0;
+        }
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "gpu_heap")) g_settings.gpu_heap = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
@@ -312,6 +319,8 @@ void settings_save(void) {
     fprintf(f, "rumble = %d\nrumble_strength = %d\nrumble_phone = %d\n", g_settings.rumble, g_settings.rumble_strength,
             g_settings.rumble_phone);
     fprintf(f, "thermal_cap = %d\n", g_settings.thermal_cap);
+    fprintf(f, "stick_deadzone = %.2f\nstick_anti_deadzone = %.2f\n", g_settings.stick_deadzone,
+            g_settings.stick_anti_deadzone);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)
     fprintf(f, "gpu_heap = %s\nturnip_lrz = %s\nlog_file = %d\ngpu_model = %s\n", tri[g_settings.gpu_heap < 0 ? 0 : g_settings.gpu_heap ? 2 : 1],
