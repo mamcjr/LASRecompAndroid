@@ -2,7 +2,7 @@
 
 **English** | [Português](README.pt-BR.md)
 
-[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S)
+[![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S) [![PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3265-the-legend-of-zelda-links-awakening/)
 
 An Android port of **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by peiikai: a static recompilation of
 *The Legend of Zelda: Link's Awakening* (Nintendo Switch, 2019). As in the original project, this is **not
