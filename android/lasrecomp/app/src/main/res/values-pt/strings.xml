@@ -2,6 +2,9 @@
 <resources>
     <string name="shortcut_system_driver">Driver do sistema</string>
     <string name="shortcut_system_driver_long">Abrir com o driver do sistema</string>
+    <string name="shortcut_pick_driver">Escolher driver</string>
+    <string name="shortcut_pick_driver_long">Escolher um driver Vulkan (.zip)</string>
+    <string name="driver_not_a_package">Não é um pacote de driver (.zip ou .so): o driver não mudou.</string>
     <string name="import_saves_title">Importar saves?</string>
     <string name="import_saves_message">Isto substitui todos os slots de save atuais. Um backup é guardado e pode ser exportado com Exportar saves anteriores.</string>
     <string name="import_saves_continue">Continuar</string>

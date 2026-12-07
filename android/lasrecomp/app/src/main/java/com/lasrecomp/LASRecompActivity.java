@@ -19,6 +19,7 @@ package com.lasrecomp;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -669,7 +670,7 @@ public class LASRecompActivity extends SDLActivity {
             Uri f = result == Activity.RESULT_OK && data != null ? data.getData() : null;
             if (f == null) showDriverError(null);
             else new Thread(() -> {
-                if (copyDriver(f) != null) restartApp();
+                if (copyDriver(this, f) != null) restartApp();
                 else runOnUiThread(() -> showDriverError(getString(R.string.driver_install_failed)));
             }, "driver").start();
             return;
@@ -947,7 +948,7 @@ public class LASRecompActivity extends SDLActivity {
     // A driver package (.zip, or a bare .so) into <external files>/drivers, in place of any there (customDriver loads
     // it at the next start)
     private void importDriver(Uri f) {
-        String name = copyDriver(f);
+        String name = copyDriver(this, f);
         nativeDriverPicked(name != null ? name : "");
     }
 
@@ -974,20 +975,20 @@ public class LASRecompActivity extends SDLActivity {
         nativeFontsPicked(paths.toArray(new String[0]));
     }
 
-    // (the package's name, or null: not a .zip / .so, or it couldn't be copied)
-    private String copyDriver(Uri f) {
+    // (the package's name, or null: not a .zip / .so, or it couldn't be copied). Also DriverPickActivity's.
+    static String copyDriver(Context ctx, Uri f) {
         String name = "driver.zip";
-        try (Cursor c = getContentResolver().query(f, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+        try (Cursor c = ctx.getContentResolver().query(f, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
         } catch (Exception ignored) {
         }
         String low = name.toLowerCase();
         if (!low.endsWith(".zip") && !low.endsWith(".so")) return null;
         try {
-            File dir = new File(getExternalFilesDir(null), "drivers");
+            File dir = new File(ctx.getExternalFilesDir(null), "drivers");
             deleteTree(dir);
             dir.mkdirs();
-            try (InputStream in = getContentResolver().openInputStream(f)) {
+            try (InputStream in = ctx.getContentResolver().openInputStream(f)) {
                 copy(in, new File(dir, name));
             }
             return name;

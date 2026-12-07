@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Long-press the app icon: back to the system's Vulkan driver without opening the app first (a custom driver that
-     draws garbage, or never draws, leaves Settings out of reach). LASRecompActivity.SYSTEM_DRIVER. -->
+     draws garbage, or never draws, leaves Settings out of reach). LASRecompActivity.SYSTEM_DRIVER. And a driver
+     package chosen before the game starts (a system driver too old for the game stops the app before the start
+     screen): DriverPickActivity. -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
         android:shortcutId="system_driver"
@@ -12,5 +14,16 @@
             android:action="com.lasrecomp.action.SYSTEM_DRIVER"
             android:targetPackage="com.lasrecomp.android"
             android:targetClass="com.lasrecomp.LASRecompActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="pick_driver"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_pick_driver"
+        android:shortcutLongLabel="@string/shortcut_pick_driver_long">
+        <intent
+            android:action="com.lasrecomp.action.PICK_DRIVER"
+            android:targetPackage="com.lasrecomp.android"
+            android:targetClass="com.lasrecomp.DriverPickActivity" />
     </shortcut>
 </shortcuts>
