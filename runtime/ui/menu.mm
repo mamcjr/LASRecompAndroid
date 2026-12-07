@@ -754,6 +754,21 @@ static void tab_about(void) {
     toggle("360-degree movement", &g_settings.move_360);
     hint("Link walks in the exact direction of the stick instead of snapping to 8 directions.");
     ImGui::Spacing();
+#ifdef __ANDROID__
+    header("Controller");  // (the game's vibration: hle/input.c input_rumble_poll; upstream's Rumble and Intensity)
+    toggle("Rumble", &g_settings.rumble);
+    hint("The game's vibration on the controller's motors.");
+    if (g_settings.rumble) {
+        static const char *const pct[] = {"25%", "50%", "75%", "100%"};
+        int i = g_settings.rumble_strength / 25 - 1;
+        if (i < 0 || i > 3) i = 3;
+        if (choice("Intensity", &i, pct, 4)) g_settings.rumble_strength = (i + 1) * 25;
+        toggle("Phone's motor when the controller has none", &g_settings.rumble_phone);
+        hint("Some controllers don't show their motors to Android, and handhelds' built-in controls vibrate through the "
+             "device's motor: this plays the rumble there instead (touch play too).");
+    }
+    ImGui::Spacing();
+#endif
     header("Button prompts");
     {
         static const char *const fam[] = {"Nintendo", "Xbox", "PlayStation"};

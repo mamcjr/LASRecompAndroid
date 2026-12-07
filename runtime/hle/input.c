@@ -18,6 +18,9 @@
 #include "../nvn/renderer.h"
 #include "../settings.h"
 #include "../input_bind.h"
+#ifdef __ANDROID__
+#include "../rumble.h"
+#endif
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -37,6 +40,97 @@ static uint8_t test_keys[SDL_SCANCODE_COUNT];
 static _Atomic uint32_t test_pad;
 static _Atomic int32_t test_lx, test_ly;  // (a resting stick's drift: "lstick" in LARECOMP_HOST_INPUT)
 static bool host_test;  // (then a real controller is left out: the player's own pad must not spoil the test)
+
+#ifdef __ANDROID__
+// ---- vibration (upstream LASRecomp's rumble bridge, gitarre1234rr5, with its Rumble / Intensity settings): the game's
+// IPC threads publish each side's value (services/hid_set.c); only this (UI) thread touches SDL's pad. Switch values
+// are latched until changed, with no duration: SDL's 250 ms effect is renewed every 100 ms while frames go on, so a
+// stalled game can't leave a motor running. Android: a controller Android shows no motor for (some Bluetooth ones),
+// or none at all, plays it on the phone's own motor when Controls > Phone's motor is on (from my other ports).
+static SDL_SpinLock rumble_lock;
+static RumbleValue rumble_values[2];
+static bool rumble_allowed = true;
+static _Atomic uint64_t rumble_frame_ms;
+static uint16_t rumble_last_lo, rumble_last_hi;
+static uint64_t rumble_last_ms;
+static bool rumble_warned, rumble_phone_on;
+
+static void rumble_clear(void) {
+    SDL_LockSpinlock(&rumble_lock);
+    memset(rumble_values, 0, sizeof rumble_values);
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+void input_rumble_send(uint32_t h, const RumbleValue *v) {
+    int side = rumble_side(h);
+    SDL_LockSpinlock(&rumble_lock);
+    if (side >= 0 && rumble_allowed) rumble_values[side] = *v;
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+RumbleValue input_rumble_get(uint32_t h) {
+    RumbleValue v = {0, 160, 0, 320};
+    int side = rumble_side(h);
+    SDL_LockSpinlock(&rumble_lock);
+    if (side >= 0 && rumble_allowed) v = rumble_values[side];
+    SDL_UnlockSpinlock(&rumble_lock);
+    return v;  // (the requested value, not the motor's)
+}
+void input_rumble_permit(bool allowed) {
+    SDL_LockSpinlock(&rumble_lock);
+    rumble_allowed = allowed;
+    if (!allowed) memset(rumble_values, 0, sizeof rumble_values);
+    SDL_UnlockSpinlock(&rumble_lock);
+}
+bool input_rumble_permitted(void) {
+    SDL_LockSpinlock(&rumble_lock);
+    bool allowed = rumble_allowed;
+    SDL_UnlockSpinlock(&rumble_lock);
+    return allowed;
+}
+void input_rumble_poll(void) {
+    extern bool menu_is_open(void);
+    extern void plat_vibrate(int amplitude, int ms);
+    uint64_t now = SDL_GetTicks(), last_frame = atomic_load(&rumble_frame_ms);
+    bool motors = pad && SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+    bool phone = !motors && g_settings.rumble_phone;
+    uint16_t lo = 0, hi = 0;
+    bool suppress = (now > last_frame && now - last_frame > 250) || (!motors && !phone) || host_test || !g_settings.rumble ||
+                    menu_is_open();
+    SDL_LockSpinlock(&rumble_lock);
+    if (suppress) memset(rumble_values, 0, sizeof rumble_values);
+    else if (rumble_allowed) {
+        rumble_mix(rumble_values, &lo, &hi);
+        int pct = g_settings.rumble_strength;  // (Controls: Intensity)
+        if (pct > 0 && pct < 100) lo = (uint16_t)(lo * pct / 100), hi = (uint16_t)(hi * pct / 100);
+    }
+    SDL_UnlockSpinlock(&rumble_lock);
+    if (lo != rumble_last_lo || hi != rumble_last_hi || ((lo || hi) && now - rumble_last_ms >= 100)) {
+        static int where = -1;  // (where it goes, when that changes: tells a player's "it doesn't vibrate" apart)
+        if ((lo || hi) && where != motors) {
+            where = motors;
+            LOG("[rumble] the game's vibration to %s\n", motors ? "the controller's motors" : "the phone's motor");
+        }
+        if (motors) {
+            if (!SDL_RumbleGamepad(pad, lo, hi, (lo || hi) ? 250 : 0) && !rumble_warned) {
+                LOG("[rumble] unavailable: %s\n", SDL_GetError());
+                rumble_warned = true;
+            }
+        }
+        if (phone && (lo || hi)) plat_vibrate((lo > hi ? lo : hi) * 255 / 65535, 250), rumble_phone_on = true;
+        else if (rumble_phone_on) plat_vibrate(0, 0), rumble_phone_on = false;  // (stopped, or a controller took it)
+        rumble_last_ms = now;
+    }
+    rumble_last_lo = lo, rumble_last_hi = hi;
+}
+static void rumble_pad_off(void) {  // (the pad's motors stopped before it is closed or replaced)
+    if (pad) SDL_RumbleGamepad(pad, 0, 0, 0);
+    rumble_last_lo = rumble_last_hi = 0;
+    rumble_warned = false;
+}
+RT_ON_RESET(input_rumble_reset) {
+    rumble_clear();
+    input_rumble_permit(true);
+}
+#endif
 
 static int held_key(int sc) { return sc > 0 && sc < SDL_SCANCODE_COUNT && (keys_down[sc] || test_keys[sc]); }
 
@@ -90,6 +184,9 @@ static void recompute_pad(void) {
 
 // Forget held keys (the menu took focus); the gamepad is re-read on its next event.
 void input_reset(void) {
+#ifdef __ANDROID__
+    rumble_clear();
+#endif
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
 }
@@ -213,6 +310,7 @@ static void use_pad(SDL_JoystickID id, const char *why) {
     if (pad && SDL_GetGamepadID(pad) == id) return;
     SDL_Gamepad *p = SDL_OpenGamepad(id);
     if (!p) { LOG("[input] gamepad %u: %s\n", (unsigned)id, SDL_GetError()); return; }
+    rumble_pad_off();
     if (pad) SDL_CloseGamepad(pad);
     pad = p;
     LOG("[input] gamepad: %s (%s)\n", SDL_GetGamepadName(pad), why);
@@ -260,6 +358,9 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+#ifdef __ANDROID__
+            rumble_pad_off();
+#endif
             SDL_CloseGamepad(pad); pad = NULL; note_family();
 #ifdef __ANDROID__
             pick_pad("another one left");  // (a controller still connected takes over)
@@ -450,6 +551,9 @@ volatile int g_inject_plus;  // frames to hold Plus for the game (movie.c: A/B s
 #include "benchmark_settings.h"
 RT_ON_RESET(input_reboot_reset) { g_pad_obj = 0; g_inject_plus = 0; }  // (reboot: the controller object was guest memory)
 void input_frame(uint64_t frame) {
+#ifdef __ANDROID__
+    atomic_store(&rumble_frame_ms, SDL_GetTicks());  // (frames go on: the rumble may go on)
+#endif
     if (g_pad_obj && getenv("LARECOMP_DUMP_PAD") && frame % 600 == 0) {
         const uint8_t *m = (const uint8_t *)(uintptr_t)(g_pad_obj - 0x98);
         LOG("[pad] mgr %llx 4e0=%u 4e4=%u 4e8=%u 548=%#x 54c..=%02x %02x %02x 56c=%02x\n", g_pad_obj - 0x98,
@@ -659,18 +763,28 @@ HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS
     LOG("[input] style set update event bound\n");
 }
 
-// Vibration devices: accepted but inert (the SDK's vibration node graph stays recompiled).
+// Vibration devices (Android: the SDK's vibration node graph stays recompiled; HID IPC 201 / 206 sends its output to
+// rumble.h with the native-layout handles below - upstream LASRecomp's; elsewhere accepted but inert).
 HLE_FUNC("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_init_vibration) { (void)c; }
 HLE_FUNC("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", hid_vibration_handles) {
     uint32_t *out = (uint32_t *)(uintptr_t)c->x[0];
     int n = (int)c->x[1] < 2 ? (int)c->x[1] : 2;
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[2];
+#ifdef __ANDROID__
+    for (int i = 0; i < n; i++) out[i] = 3u | ((id & 0xFF) << 8) | ((uint32_t)i << 16);  // style, player, device index
+#else
     for (int i = 0; i < n; i++) out[i] = (id & 0xFF) << 8 | (uint32_t)i | 0x03000000u;  // type, player, position
+#endif
     c->x[0] = (uint64_t)n;
 }
 HLE_FUNC("_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", hid_vibration_info) {
     uint32_t *info = (uint32_t *)(uintptr_t)c->x[0];
     uint32_t h = *(uint32_t *)(uintptr_t)c->x[1];
     info[0] = 1;        // VibrationDeviceType_LinearResonantActuator
+#ifdef __ANDROID__
+    int side = rumble_side(h);
+    info[1] = side < 0 ? 0 : (uint32_t)side + 1;  // None=0, Left=1, Right=2
+#else
     info[1] = h & 1;    // position: left / right
+#endif
 }

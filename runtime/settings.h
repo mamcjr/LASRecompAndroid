@@ -46,6 +46,9 @@ typedef struct {
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
     int overlay_scale;    // its size, 40-150 % (100: the size it always had), and its opacity, 20-100 %
     int overlay_opacity;
+    bool rumble;          // the game's vibration on the controller (upstream's Rumble; hle/input.c)
+    int rumble_strength;  // its intensity, percent (25 / 50 / 75 / 100)
+    bool rumble_phone;    // ... on the phone's own motor when the controller shows Android none, or with no controller
     int overlay_items;    // what the full style shows: OVERLAY_* bits (an item switched off isn't drawn)
 #define OVERLAY_FPS 1      // frame rate and frame time, their graph and 48 s charts
 #define OVERLAY_GPU 2      // the GPU (driver, its time a frame, load and clock, the wait on it)

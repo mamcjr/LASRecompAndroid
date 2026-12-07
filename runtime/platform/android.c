@@ -395,6 +395,21 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     return di.dli_sname;
 }
 
+// The phone's own vibration motor (LASRecompActivity.vibrateDevice): amplitude 1-255 for ms, 0 stops it. From the SDL
+// thread (hle/input.c input_rumble_poll).
+void plat_vibrate(int amplitude, int ms) {
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+    if (!env || !act) return;
+    jclass c = (*env)->GetObjectClass(env, act);
+    static jmethodID m;
+    if (!m) m = (*env)->GetStaticMethodID(env, c, "vibrateDevice", "(II)V");
+    if (m) (*env)->CallStaticVoidMethod(env, c, m, (jint)amplitude, (jint)ms);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, c);
+    (*env)->DeleteLocalRef(env, act);
+}
+
 // A graphics driver the game can't run on: LASRecompActivity.driverErrorDialog offers to install another one (or go
 // back to the system's) and starts the app again - the Settings rows that choose the driver are out of reach when it
 // fails before the start screen (issue #4). From LASRecomp-Android-Plus (MIT). False: no dialog shown.

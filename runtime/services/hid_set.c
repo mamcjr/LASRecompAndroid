@@ -4,6 +4,11 @@
 #include "../hle.h"
 #include "../ipc.h"
 #include "../settings.h"
+#ifdef __ANDROID__
+#include <stdlib.h>
+
+#include "../rumble.h"
+#endif
 
 static uint32_t new_event_handle(void) {
     uint32_t w, r;
@@ -26,13 +31,70 @@ static void applet_resource(Service *s, IpcReq *req, IpcResp *resp) {
 
 SERVICE("hid", hid) {
     (void)s;
+#ifdef __ANDROID__
+    {   // LARECOMP_LOG_HID=1 (diagnosis): each command the game asks of hid, the first time
+        static int on = -1;
+        static bool seen[1024];
+        if (on < 0) on = getenv("LARECOMP_LOG_HID") != NULL;
+        if (on && req->cmd < 1024 && !seen[req->cmd]) seen[req->cmd] = true, LOG("[hid] command %u\n", req->cmd);
+    }
+#endif
     switch (req->cmd) {
     case 0: ipc_return_object(resp, service_new("IAppletResource", applet_resource, NULL)); break;
     case 40: case 106: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
     case 101: OUT(uint32_t, 0) = 0x1F; resp_size(resp, 4); break;  // GetSupportedNpadStyleSet
     case 121: OUT(int64_t, 0) = 0; resp_size(resp, 8); break;      // GetNpadJoyHoldType
     case 129: OUT(int64_t, 0) = 0; resp_size(resp, 8); break;      // GetNpadHandheldActivationMode
+#ifdef __ANDROID__
+    // Vibration (upstream LASRecomp's bridge, gitarre1234rr5): the game's own vibration graph (recompiled) sends what
+    // each motor plays per device handle; hle/input.c turns it into the controller's (or the phone's) rumble
+    case 201: {  // SendVibrationValue: handle, four floats, padding, ARUID
+        if (req->data_size < 32) { resp->result = 0xD401; break; }
+        uint32_t h; RumbleValue v;
+        memcpy(&h, req->data, sizeof h);
+        memcpy(&v, req->data + 4, sizeof v);
+        input_rumble_send(h, &v);
+        break;
+    }
+    case 202: {  // GetActualVibrationValue (best-effort requested state)
+        if (req->data_size < 16) { resp->result = 0xD401; break; }
+        RumbleValue v = input_rumble_get(IN(uint32_t, 0));
+        memcpy(resp->data, &v, sizeof v); resp_size(resp, sizeof v);
+        break;
+    }
+    case 204:  // PermitVibration
+        if (req->data_size < 1) { resp->result = 0xD401; break; }
+        input_rumble_permit((IN(uint8_t, 0) & 1) != 0); break;
+    case 205: OUT(uint8_t, 0) = input_rumble_permitted(); resp_size(resp, 1); break;  // IsVibrationPermitted
+    case 211:  // IsVibrationDeviceMounted: player 1's, as hle/input.c hands them out
+        OUT(uint8_t, 0) = req->data_size >= 4 && rumble_side(IN(uint32_t, 0)) >= 0;
+        resp_size(resp, 1); break;
+    case 206: {  // SendVibrationValues: parallel handle / value buffers
+        IpcBuf *handles = in_buf(req, 0), *values = in_buf(req, 1);
+        if (!handles || !values || handles->size % 4 || values->size % sizeof(RumbleValue) ||
+            handles->size / 4 != values->size / sizeof(RumbleValue) ||
+            handles->size / 4 > 64 || (handles->size && (!handles->addr || !values->addr))) {
+            resp->result = 0xD401; break;
+        }
+        for (uint64_t i = 0; i < handles->size / 4; i++) {  // (memcpy: guest buffers may be unaligned)
+            uint32_t h; RumbleValue v;
+            memcpy(&h, (const void *)(uintptr_t)(handles->addr + i * 4), sizeof h);
+            memcpy(&v, (const void *)(uintptr_t)(values->addr + i * sizeof v), sizeof v);
+            input_rumble_send(h, &v);
+            static int logged = -1;  // (LARECOMP_LOG_HID: the first value, and the first that moves a motor)
+            if (logged < 0) logged = getenv("LARECOMP_LOG_HID") ? 0 : 2;
+            if (logged < 2 && (!logged || v.low_amp > 0 || v.high_amp > 0)) {
+                LOG("[hid] vibration %#x (side %d): low %.3f at %.0f Hz, high %.3f at %.0f Hz\n", h, rumble_side(h),
+                    v.low_amp, v.low_hz, v.high_amp, v.high_hz);
+                logged++;
+            }
+        }
+        break;
+    }
+    case 203: case 207: case 208: case 209: case 210: break;  // the rest of vibration: accepted
+#else
     case 201: case 202: case 203: case 206: case 207: case 208: case 209: break;  // vibration
+#endif
     case 200: memset(resp->data, 0, 0x10); OUT(uint32_t, 0) = 1; resp_size(resp, 0x10); break;
     default: break;  // Activate*/Set*: accept
     }

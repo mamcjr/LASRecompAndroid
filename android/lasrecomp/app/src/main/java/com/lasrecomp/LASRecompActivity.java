@@ -64,6 +64,32 @@ public class LASRecompActivity extends SDLActivity {
     private static native void nativeDeviceStats(float battTempC, float battPct, float watts, int thermal, float headroom,
                                                  float displayHz);
 
+    // The game's rumble on the phone's (or a handheld's) own motor, where the controller has none (hle/input.c
+    // input_rumble_poll, Controls > Phone's motor): a one-shot of ms at amplitude 1-255 the native side renews while the
+    // game keeps vibrating, so a stalled game stops it; 0 stops it now.
+    public static void vibrateDevice(int amplitude, int ms) {
+        LASRecompActivity a = self;
+        if (a == null) return;
+        try {
+            android.os.Vibrator v;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                android.os.VibratorManager vm = (android.os.VibratorManager) a.getSystemService(android.content.Context.VIBRATOR_MANAGER_SERVICE);
+                v = vm != null ? vm.getDefaultVibrator() : null;
+            } else {
+                v = (android.os.Vibrator) a.getSystemService(android.content.Context.VIBRATOR_SERVICE);
+            }
+            if (v == null || !v.hasVibrator()) return;
+            if (amplitude <= 0) { v.cancel(); return; }
+            int amp = v.hasAmplitudeControl() ? Math.max(1, Math.min(255, amplitude)) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+            // as a game's, not touch feedback: with the phone's touch vibration off, HyperOS ignored those
+            android.media.AudioAttributes aa = new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_GAME).build();
+            v.vibrate(android.os.VibrationEffect.createOneShot(ms, amp), aa);
+        } catch (Throwable t) {
+            Log.w(TAG, "vibrateDevice: " + t);
+        }
+    }
+
     // Frame generation (runtime/nvn/vulkan/framegen.c): the display's fastest mode at its resolution, for in-between
     // frames at any frame rate (the game's 60 on a 120 Hz display: 120 on the screen); 0: the system's own choice
     public static void preferRefreshRate(float hz) {

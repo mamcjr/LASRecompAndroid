@@ -40,6 +40,8 @@ Settings g_settings = {
     .overlay_scale = 100,
     .overlay_opacity = 100,
     .overlay_items = OVERLAY_ALL,
+    .rumble = true,
+    .rumble_strength = 100,
     .gpu_heap = -1,
     .turnip_lrz = -1,
 #else
@@ -195,6 +197,9 @@ void settings_load(void) {
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
         else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val) & OVERLAY_ALL;
+        else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
+        else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val) < 25 || atoi(val) > 100 ? 100 : atoi(val);
+        else if (!strcmp(key, "rumble_phone")) g_settings.rumble_phone = atoi(val) != 0;
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "gpu_heap")) g_settings.gpu_heap = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
@@ -302,6 +307,8 @@ void settings_save(void) {
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
     fprintf(f, "overlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n", g_settings.overlay_scale,
             g_settings.overlay_opacity, g_settings.overlay_items);
+    fprintf(f, "rumble = %d\nrumble_strength = %d\nrumble_phone = %d\n", g_settings.rumble, g_settings.rumble_strength,
+            g_settings.rumble_phone);
     fprintf(f, "mods_off = %s\n", g_settings.mods_off);
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)
     fprintf(f, "gpu_heap = %s\nturnip_lrz = %s\nlog_file = %d\ngpu_model = %s\n", tri[g_settings.gpu_heap < 0 ? 0 : g_settings.gpu_heap ? 2 : 1],

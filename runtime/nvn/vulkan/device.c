@@ -2287,6 +2287,8 @@ int ui_run(void) {
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
         pcache_autosave_poll();  // (the pipeline cache to disk now and then, on its own thread)
+        extern void input_rumble_poll(void);  // (hle/input.c: the game's vibration to the controller or the phone)
+        input_rumble_poll();
 #endif
     }
 }
