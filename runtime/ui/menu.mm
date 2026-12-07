@@ -1026,16 +1026,26 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(18 * scale, 18 * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(14 * scale, 14 * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 26 * scale);
-    float height = fmaxf(1, ImGui::GetContentRegionAvail().y - 86 * scale);
-    float rail = fminf(ImGui::GetContentRegionAvail().x * 0.29f, 280 * scale);
+    // (sizes from docs/ui/IMPLEMENTATION-SPEC.md, in pixels of its 520-high reference: R)
+    const float R = ImGui::GetIO().DisplaySize.y / 520.0f, back_h = fmaxf(53 * R, 64 * scale);
+    float height = fmaxf(1, ImGui::GetContentRegionAvail().y - back_h - ImGui::GetStyle().ItemSpacing.y);
+    float rail = fminf(ImGui::GetContentRegionAvail().x * 0.27f, fmaxf(280 * scale, 250 * R));
     // (NavFlattened, the rail and the page: a controller's d-pad moves straight between them - as separate child
     // windows each had to be entered with A and left with B)
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.14f, 0.13f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.051f, 0.141f, 0.122f, 1));  // (#0D241F)
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9 * R);
     ImGui::BeginChild("##categories", ImVec2(rail, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_NavFlattened);
+    ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     ui_touch_scroll();
-    ImGui::TextColored(settings_title_color(), "%s", tr("Categories"));
-    ImGui::Separator();
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2 * R));  // (rows close)
+    {   // CATEGORIES: small, gold, above the rows
+        float keep = ImGui::GetCurrentWindow()->FontWindowScale;
+        ImGui::SetWindowFontScale(keep * fminf(1, 14 * R / ImGui::GetFontSize()));
+        ImGui::TextColored(settings_title_color(), "%s", ui_upper(tr("Categories")).c_str());
+        ImGui::SetWindowFontScale(keep);
+        ImGui::Dummy(ImVec2(0, 4 * R));
+    }
     if (g_focus_tab == -1 && !prelaunch) g_focus_tab = -100;  // (in game there's no Saves & files: the open category)
     auto category = [&](int id) {
         for (int i = 0; i < ntabs; i++) if (tabs[i].id == id) {
@@ -1048,11 +1058,23 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 g_focus_tab = -99;
             }
             ImVec2 at = ImGui::GetCursorScreenPos();
-            bool picked = ImGui::Selectable(name, g_tab == id, 0, ImVec2(0, 58 * scale));
-            if (g_tab == id) {
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(at.x, at.y + 7 * scale),
-                    ImVec2(at.x + 4 * scale, at.y + 51 * scale), IM_COL32(239, 207, 137, 255), 2 * scale);
-            }
+            float row_h = 46 * R;  // (at least 44 of the reference's pixels: a finger)
+            ImGui::PushID(id);
+            // (a finger lifted leaves the pointer where it was: no row stays lit as if touched)
+            ImGuiIO &io = ImGui::GetIO();
+            bool idle_touch = io.MouseSource == ImGuiMouseSource_TouchScreen && !io.MouseDown[0];
+            if (idle_touch)
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, g_tab == id ? ImGui::GetStyleColorVec4(ImGuiCol_Header)
+                                                                          : ImVec4(0, 0, 0, 0));
+            bool picked = ImGui::Selectable("##category", g_tab == id, 0, ImVec2(0, row_h));
+            if (idle_touch) ImGui::PopStyleColor();
+            ImGui::PopID();
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            if (g_tab == id)  // (the selected row: its green, and a gold mark on its left edge)
+                dl->AddRectFilled(ImVec2(at.x, at.y + 6 * R), ImVec2(at.x + 4 * R, at.y + row_h - 6 * R),
+                                  IM_COL32(239, 207, 137, 255), 2 * R);
+            dl->AddText(ImVec2(at.x + 14 * R, at.y + (row_h - ImGui::GetFontSize()) * 0.5f),
+                        ImGui::GetColorU32(t.on ? ImGuiCol_Text : ImGuiCol_TextDisabled), name);
             if (ImGui::IsItemFocused()) { extern void ui_log_nav(const char *); ui_log_nav(t.name); }
             if (picked) {
                 g_tab = id;
@@ -1062,12 +1084,16 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         }
     };
     for (int i = 0; i < ntabs; i++) category(tabs[i].id);
+    ImGui::PopStyleVar();
     ImGui::EndChild();
     ImGui::SameLine();
     ImGui::BeginChild("##touchpage", ImVec2(0, height), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened);
     ui_touch_scroll();
-    for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) {
+    for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) {  // the page's name: gold, large, a line under it
+        float keep = ImGui::GetCurrentWindow()->FontWindowScale;
+        ImGui::SetWindowFontScale(keep * 26 * R / ImGui::GetFontSize());
         ImGui::TextColored(settings_title_color(), "%s", tr(g_tab == -1 ? "Saves & files" : tabs[i].name));
+        ImGui::SetWindowFontScale(keep);
         ImGui::Separator();
         break;
     }
@@ -1075,12 +1101,26 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     settings_page(g_tab, scale, in_game, prelaunch);
     ImGui::PopID();
     ImGui::EndChild();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.34f, 0.27f, 1));
-    if (ImGui::Button(tr(prelaunch ? "Back to start" : "Back to game"), ImVec2(-1, 64 * scale))) {
-        if (prelaunch) g_touch_settings_back = true;
-        else set_open(false);
+    {   // the Back bar: under both panes, never scrolled away; its label left, after a drawn arrow (the font has none)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.275f, 0.216f, 1));  // (#1C4637)
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0, 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(52 * R, ImGui::GetStyle().FramePadding.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9 * R);
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        bool back = ImGui::Button(tr(prelaunch ? "Back to start" : "Back to game"), ImVec2(-1, back_h));
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor();
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+        float ax = at.x + 22 * R, ay = at.y + back_h * 0.5f, k = 7 * R, t = fmaxf(1.5f, 1.6f * R);
+        dl->AddLine(ImVec2(ax, ay), ImVec2(ax + 2.2f * k, ay), ink, t);
+        dl->AddLine(ImVec2(ax, ay), ImVec2(ax + k, ay - k), ink, t);
+        dl->AddLine(ImVec2(ax, ay), ImVec2(ax + k, ay + k), ink, t);
+        if (back) {
+            if (prelaunch) g_touch_settings_back = true;
+            else set_open(false);
+        }
     }
-    ImGui::PopStyleColor();
     ImGui::PopStyleVar(3);
     g_tab_request = -2;
     opt_focus_first(false);
@@ -1291,8 +1331,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 110));
         float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;
 #ifdef __ANDROID__
-        w = io.DisplaySize.x * 0.94f;
-#endif  // (all the height: a slim margin)
+        w = io.DisplaySize.x * 0.88f, h = io.DisplaySize.y * 0.88f;  // (centred, a margin on every side)
+#endif
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
         ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);

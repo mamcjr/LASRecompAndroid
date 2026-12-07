@@ -61,20 +61,44 @@ void ui_log_nav(const char *what) {
     if (on < 0) on = getenv("LARECOMP_LOG_NAV") != NULL;
     if (on && what != last) __android_log_print(ANDROID_LOG_INFO, "LASRecomp", "[nav] %s", what), last = what;
 }
-static void touch_begin(const char *label, const char *desc, bool heading = true) {
+// Each option is one card (docs/ui/IMPLEMENTATION-SPEC.md): its label upper left, the description under it, the
+// control on the right, centred on the card's height. The card is drawn on a layer behind once its height is known.
+// control: the control's width (<= 0: the usual share of the card; a checkbox gives its own).
+static ImDrawListSplitter g_card_layers;
+static ImVec2 g_card_at;
+static float g_card_w, g_card_h;
+static float card_unit() { return ImGui::GetIO().DisplaySize.y / 520.0f; }  // (the reference's pixel)
+static float card_control_w(float w) { return fminf(w * 0.40f, 300 * card_unit()); }
+static void touch_begin(const char *label, const char *desc, bool heading = true, float control = 0) {
     g_row_label = label;
     ImGui::PushID(label);
-    ImGui::PushTextWrapPos(0);
-    if (heading) ImGui::TextUnformatted(tr(label));
-    ImGui::PopTextWrapPos();
-    if (desc && *desc) {
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr(desc));
+    float R = card_unit(), pad = 14 * R, gap = 16 * R;
+    ImVec2 at = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    bool text = heading || (desc && *desc);
+    float cw = !text ? w - 2 * pad : control > 0 ? fminf(control, w * 0.5f) : card_control_w(w);
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    g_card_layers.Split(dl, 2);
+    g_card_layers.SetCurrentChannel(dl, 1);
+    float top = at.y + pad, bottom = top;
+    if (text) {
+        ImGui::SetCursorScreenPos(ImVec2(at.x + pad, top));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + (w - 2 * pad - cw - gap));
+        if (heading) ImGui::TextUnformatted(tr(label)), bottom = ImGui::GetItemRectMax().y;
+        if (desc && *desc) {
+            ImGui::SetCursorScreenPos(ImVec2(at.x + pad, ImGui::GetCursorScreenPos().y));  // (wrapped lines: from here too)
+            ImGui::TextColored(ImVec4(0.71f, 0.78f, 0.69f, 1), "%s", tr(desc));  // (#B5C8B1)
+            bottom = ImGui::GetItemRectMax().y;
+        }
         ImGui::PopTextWrapPos();
     }
+    float fh = ImGui::GetFrameHeight();
+    g_card_h = fmaxf(fmaxf(bottom - top, fh) + 2 * pad, 72 * R);
+    g_card_at = at, g_card_w = w;
+    ImGui::SetCursorScreenPos(ImVec2(at.x + w - pad - cw, at.y + (g_card_h - fh) * 0.5f));
     ImGui::BeginDisabled(g_next_disabled);
     g_next_disabled = false;
-    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextItemWidth(cw);
 }
 // A controller on a value (the combo or slider just drawn, focused and closed): left / right step it, as the desktop's
 // rows do - its own keys while focused, so navigation doesn't move off sideways. -1 / +1, or 0.
@@ -99,7 +123,18 @@ static void touch_end() {
     }
     if (ImGui::IsItemFocused()) ui_log_nav(g_row_label);
     ImGui::EndDisabled();
-    ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    float R = card_unit(), r = 9 * R;
+    ImVec2 a = g_card_at, b(a.x + g_card_w, a.y + g_card_h);
+    ImGuiIO &io = ImGui::GetIO();  // (a finger lifted leaves the pointer there: lit only while it touches)
+    bool hot = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+               (io.MouseSource != ImGuiMouseSource_TouchScreen || io.MouseDown[0]);
+    g_card_layers.SetCurrentChannel(dl, 0);
+    dl->AddRectFilled(a, b, hot ? IM_COL32(28, 66, 54, 255) : IM_COL32(21, 52, 43, 255), r);  // (#15342B)
+    dl->AddRect(a, b, IM_COL32(195, 171, 110, hot ? 110 : 60), r, 0, fmaxf(1, R * 0.6f));
+    g_card_layers.Merge(dl);
+    ImGui::SetCursorScreenPos(ImVec2(a.x, b.y));
+    ImGui::Dummy(ImVec2(g_card_w, 11 * R - ImGui::GetStyle().ItemSpacing.y));  // (the cards' gap)
     ImGui::PopID();
 }
 #endif
@@ -207,9 +242,16 @@ static int row(const char *label, const std::string &value, bool changed, const 
     return step;
 }
 
+#ifdef __ANDROID__
+static float check_w(const char *a, const char *b) {  // a checkbox / radio and the longer of its two texts
+    return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x +
+           fmaxf(ImGui::CalcTextSize(tr(a)).x, ImGui::CalcTextSize(tr(b)).x) + 4;
+}
+#endif
+
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc) {
 #ifdef __ANDROID__
-    touch_begin(label, desc);
+    touch_begin(label, desc, true, check_w("Enabled", "Disabled"));
     bool changed = ImGui::Checkbox(tr(*v ? "Enabled" : "Disabled"), v);
     touch_end(); return changed;
 #endif
@@ -300,7 +342,7 @@ bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const
 bool opt_button(const char *label, const char *desc) {
 #ifdef __ANDROID__
     touch_begin(label, desc, false);
-    bool clicked = ImGui::Button(tr(label), ImVec2(-1, 0));
+    bool clicked = ImGui::Button(tr(label), ImVec2(ImGui::CalcItemWidth(), 0));
     touch_end(); return clicked;
 #else
     return row(label, "", false, desc) == 2;
@@ -309,7 +351,7 @@ bool opt_button(const char *label, const char *desc) {
 
 bool opt_radio(const char *label, bool selected, const char *desc) {
 #ifdef __ANDROID__
-    touch_begin(label, desc);
+    touch_begin(label, desc, true, check_w("Selected", "Select"));
     bool touch_chosen = ImGui::RadioButton(tr(selected ? "Selected" : "Select"), selected);
     touch_end(); return touch_chosen && !selected;
 #endif
@@ -328,7 +370,7 @@ bool opt_action(const char *label, const char *value, const char *desc, bool upp
 #ifdef __ANDROID__
     bool has_value = value && *value;
     touch_begin(label, desc, has_value);
-    bool clicked = ImGui::Button(has_value ? value : tr(label), ImVec2(-1, 0));
+    bool clicked = ImGui::Button(has_value ? value : tr(label), ImVec2(ImGui::CalcItemWidth(), 0));
     touch_end(); return clicked;
 #else
     return row(label, value ? value : "", false, desc, upper) == 2;

@@ -1313,22 +1313,47 @@ static void sparkle(ImDrawList *dl, ImVec2 c, float r, float k, float spin) {
     dl->AddConvexPolyFilled(pts, 8, IM_COL32(255, 248, 215, (int)(235 * k)));
 }
 
+#ifdef __ANDROID__
+// The home screen's sizes (docs/ui/IMPLEMENTATION-SPEC.md), from a 520-high landscape reference: R is one of its pixels
+struct HomeCard { float R, w, h, gap, pad, title, desc; };
+static HomeCard home_card(void) {
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    HomeCard c;
+    c.R = ds.y / 520.0f;
+    c.w = fminf(420 * c.R, ds.x * 0.5f - 28 * c.R);  // (the card, from its left edge)
+    c.h = 76 * c.R, c.gap = 9 * c.R, c.pad = 16 * c.R;  // (pad: the card's edge to its text)
+    c.title = 24 * c.R, c.desc = 15 * c.R;
+    return c;
+}
+// The footer's height (two lines of the small font, and a margin under them): the cards stay above it
+static float home_footer_h(const HomeCard &c) {
+    return 2 * (g_font_small->FontSize * ImGui::GetIO().FontGlobalScale + ImGui::GetStyle().ItemSpacing.y) + 14 * c.R;
+}
+static float home_card_text_y(const HomeCard &c) { return (c.h - c.title - 2 * c.R - c.desc) * 0.5f - 2 * c.R; }
+// x of the label's [b, e) from where the label starts (the version arrows' touch areas)
+static float home_card_text(const char *b, const char *e) {
+    return g_font_small->CalcTextSizeA(home_card().title, FLT_MAX, 0, b, e).x;
+}
+#endif
+
 // split .. split_end: that part of the label in its own colour (PLAY's choice: Vanilla in vanilla cream)
 static bool menu_item(const char *label, bool enabled, bool *hovered = NULL, const char *split = NULL, ImU32 col2 = 0,
                       const char *split_end = NULL) {
     if (!split) label = tr(label);
 #ifdef __ANDROID__
     {
-    // The home screen uses the same large, readable actions as the other Android ports.
-    // Keep the label's origin unchanged: the version arrows and controller navigation use it.
-    float s = ImGui::GetIO().DisplaySize.y / 720.0f;
+    // The home screen's action cards (docs/ui/IMPLEMENTATION-SPEC.md): the whole card is the touch target. The label
+    // starts at the cursor (the version arrows' touch areas are measured from there: home_card_text).
+    HomeCard hc = home_card();
+    float s = hc.R * 520.0f / 720.0f;
     ImGui::PushFont(g_font_small);
     ImVec2 at = ImGui::GetCursorScreenPos();
-    float w = fminf(430 * s, ImGui::GetContentRegionAvail().x - 22 * s), h = 69 * s;
+    float w = hc.w - hc.pad, h = hc.h;
     ImGui::PushID(label, split ? split : label + strlen(label));
     ImGui::BeginDisabled(!enabled);
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
-    bool clicked = ImGui::InvisibleButton("##home", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
+    ImGui::SetCursorScreenPos(ImVec2(at.x - hc.pad, at.y));  // (the whole card)
+    bool clicked = ImGui::InvisibleButton("##home", ImVec2(w + hc.pad, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
     bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
     ImGui::EndDisabled();
@@ -1339,7 +1364,7 @@ static bool menu_item(const char *label, bool enabled, bool *hovered = NULL, con
                        !strcmp(label, tr("SETTINGS")) ? tr("Picture, audio, controls and files") :
                        !strcmp(label, tr("SET UP GAME FILES")) ? tr("Select and prepare your game files") : tr("Close the app");
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 a(at.x - 17 * s, at.y), b(at.x + w, at.y + h - 5 * s);
+    ImVec2 a(at.x - hc.pad, at.y), b(at.x + w, at.y + h);
     ImU32 fill = primary ? IM_COL32(238, 215, 153, enabled ? 246 : 110) :
                     hot ? IM_COL32(36, 83, 65, 246) : IM_COL32(12, 48, 40, 222);
     ImU32 border = hot ? IM_COL32(255, 232, 173, 235) : IM_COL32(214, 194, 135, primary ? 185 : 90);
@@ -1348,14 +1373,18 @@ static bool menu_item(const char *label, bool enabled, bool *hovered = NULL, con
     if (hot) dl->AddRect(a, b, IM_COL32(255, 248, 207, 180), 11 * s, 0, 2 * s);
     ImU32 fg = primary ? IM_COL32(35, 54, 42, enabled ? 255 : 150) : IM_COL32(248, 243, 221, enabled ? 255 : 130);
     ImU32 sub = primary ? IM_COL32(69, 85, 61, enabled ? 255 : 130) : IM_COL32(179, 208, 178, enabled ? 255 : 120);
-    float fs = ImGui::GetFontSize(), ty = at.y + 6 * s;
-    dl->AddText(ImGui::GetFont(), fs, ImVec2(at.x, ty), fg, label);
-    dl->AddText(ImGui::GetFont(), fs * 0.60f, ImVec2(at.x, ty + fs + 1 * s), sub, desc);
-    float ax = b.x - 21 * s, ay = at.y + 30 * s;
+    float ty = at.y + home_card_text_y(hc);
+    dl->AddText(g_font_small, hc.title, ImVec2(at.x, ty), fg, label);
+    dl->PushClipRect(a, ImVec2(b.x - 44 * hc.R, b.y), true);  // (the description stays clear of the arrow)
+    dl->AddText(g_font_small, hc.desc, ImVec2(at.x, ty + hc.title + 2 * hc.R), sub, desc);
+    dl->PopClipRect();
+    float ax = b.x - 22 * hc.R, ay = (a.y + b.y) * 0.5f;
     dl->AddLine(ImVec2(ax - 10 * s, ay), ImVec2(ax + 3 * s, ay), fg, 2 * s);
     dl->AddLine(ImVec2(ax - 3 * s, ay - 6 * s), ImVec2(ax + 3 * s, ay), fg, 2 * s);
     dl->AddLine(ImVec2(ax - 3 * s, ay + 6 * s), ImVec2(ax + 3 * s, ay), fg, 2 * s);
+    (void)s;
     ImGui::PopFont();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + hc.gap);  // (the cards' gap)
     return clicked;
     }
 #endif
@@ -2037,18 +2066,19 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetScrollY(0);
             float x0 = 90 * s;
 #ifdef __ANDROID__
-            x0 = 55 * s;
+            const HomeCard hc = home_card();
+            x0 = 44 * hc.R;  // (the cards' text; the brand a little left of it, the cards' edge further)
 #endif
-            ImGui::SetCursorPos(ImVec2(x0,
+            ImGui::SetCursorPos(ImVec2(x0
 #ifdef __ANDROID__
-                                        53 * s
+                                        - 2 * hc.R, 56 * hc.R
 #else
-                                        120 * s
+                                        , 120 * s
 #endif
                                         ));
             ImGui::PushFont(g_font_title);
 #ifdef __ANDROID__
-            ImGui::SetWindowFontScale(0.76f);
+            ImGui::SetWindowFontScale(54 * hc.R / (g_font_title->FontSize * ImGui::GetIO().FontGlobalScale));  // (54 px)
 #endif
             if (page == MAIN) {  // gold to orange, shadowed (not behind the Settings / Game Files windows)
                 const char *t = "LAS Recompiled";
@@ -2070,7 +2100,7 @@ extern "C" void launcher_run(const char *root) {
             if (page == MAIN) {  // "Android" under the title, after the Android robot's head (Google, CC BY 3.0), in its green
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 ImGui::PushFont(g_font_menu);
-                float fs = ImGui::GetFontSize();
+                float fs = 28 * hc.R;  // (docs/ui/IMPLEMENTATION-SPEC.md)
                 ImGui::SetCursorPosX(x0);
                 ImVec2 p = ImGui::GetCursorScreenPos();
                 p.y -= fs * 0.3f;  // (the title's line runs deep below its letters)
@@ -2101,16 +2131,16 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 ImDrawList *dl = ImGui::GetWindowDrawList();
                 ImVec2 origin = ImGui::GetWindowPos();
-                dl->AddText(g_font_small, 14 * s, ImVec2(origin.x + x0, origin.y + 30 * s),
+                dl->AddText(g_font_small, 14 * hc.R, ImVec2(origin.x + x0 - 1 * hc.R, origin.y + 38 * hc.R),
                             IM_COL32(239, 212, 149, 255), "THE LEGEND OF ZELDA");
-                dl->AddLine(ImVec2(origin.x + x0, origin.y + 200 * s),
-                            ImVec2(origin.x + x0 + 405 * s, origin.y + 200 * s),
-                            IM_COL32(227, 206, 153, 140), 1.5f * s);
+                dl->AddLine(ImVec2(origin.x + x0 - 2 * hc.R, origin.y + 170 * hc.R),
+                            ImVec2(origin.x + x0 + 305 * hc.R, origin.y + 170 * hc.R),
+                            IM_COL32(227, 206, 153, 140), 1.5f * hc.R);
 #endif
             }
             ImGui::SetCursorPos(ImVec2(x0,
 #ifdef __ANDROID__
-                                        225 * s
+                                        185 * hc.R
 #else
                                         285 * s
 #endif
@@ -2130,13 +2160,25 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::PopFont();
 #ifdef __ANDROID__
                     g_menu_gap = 0;
-                    ImGui::SetCursorPosY(225 * s);
+                    ImGui::SetCursorPos(ImVec2(0, 185 * hc.R));
 #else
                     auto pitch = [&](float gap) { return h + 6 + gap * h + (gap >= 0 ? 2 : 1) * sp; };
                     g_menu_gap = -0.18f;
                     ImGui::SetCursorPosY(285 * s + 3 * pitch(0.35f) - 3 * pitch(g_menu_gap));
 #endif
                 }
+#ifdef __ANDROID__
+                {   // the cards (3, or 4 with Set up game files) in a column above the footer: it scrolls when they
+                    // don't fit (a short screen), the controller's cursor brings the selected one into view
+                    float bottom = ds.y - home_footer_h(hc) - 10 * hc.R;
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+                    ImGui::BeginChild("##actions", ImVec2(x0 + hc.w, fmaxf(hc.h, bottom - 185 * hc.R)), ImGuiChildFlags_None,
+                                      ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar);
+                    ImGui::PopStyleColor();
+                    ui_touch_scroll();
+                    ImGui::SetCursorPos(ImVec2(x0, 0));
+                }
+#endif
 #ifndef __ANDROID__
                 bool hov = false;
                 char label[192];
@@ -2195,18 +2237,17 @@ extern "C" void launcher_run(const char *root) {
                 snprintf(vlabel, sizeof vlabel, "%s    \xe2\x80\xb9 v%s \xe2\x80\xba", tr("PLAY"), in_play.empty() ? "?" : in_play.c_str());
                 int arrow = 0;
                 bool hov = false;
-                if (multi) {
-                    ImGui::PushFont(g_font_small);
+                if (multi) {  // (each arrow's touch area: the card's height, and wide for a finger)
+                    HomeCard hc = home_card();
                     ImVec2 at = ImGui::GetCursorScreenPos();
                     const char *lt = strstr(vlabel, "\xe2\x80\xb9"), *rt = strstr(vlabel, "\xe2\x80\xba");
-                    float h = ImGui::CalcTextSize(vlabel).y, pad = h * 0.45f;  // (a finger: more room than a mouse)
-                    float lx = at.x + ImGui::CalcTextSize(vlabel, lt).x, rx = at.x + ImGui::CalcTextSize(vlabel, rt).x;
-                    float aw = ImGui::CalcTextSize("\xe2\x80\xb9").x;
+                    float pad = hc.title * 0.6f;
+                    float lx = at.x + home_card_text(vlabel, lt), rx = at.x + home_card_text(vlabel, rt);
+                    float aw = home_card_text(lt, lt + 3);
                     ImVec2 m = ImGui::GetIO().MousePos;
-                    bool in_y = m.y >= at.y - pad && m.y <= at.y + h + pad;
+                    bool in_y = m.y >= at.y && m.y <= at.y + hc.h;
                     if (in_y && m.x >= lx - pad && m.x <= lx + aw + pad) arrow = -1;
                     if (in_y && m.x >= rx - pad && m.x <= rx + aw + pad) arrow = 1;
-                    ImGui::PopFont();
                 }
                 bool pressed = multi ? menu_item(vlabel, true, &hov, strstr(vlabel, "\xe2\x80\xb9") + 4, IM_COL32(246, 232, 176, 255),
                                                  strstr(vlabel, " \xe2\x80\xba"))
@@ -2246,6 +2287,10 @@ extern "C" void launcher_run(const char *root) {
                     );
                     float w = ImGui::CalcTextSize(tr("PLAY")).x, h = ImGui::CalcTextSize(tr("PLAY")).y;
                     ImGui::PopFont();
+#ifdef __ANDROID__
+                    w = home_card_text(tr("PLAY"), NULL), h = hc.title;  // (the card's title)
+                    play_at.y += home_card_text_y(hc);
+#endif
                     float t = (float)ImGui::GetTime(), ph = fmodf(t, 3.6f), ph2 = fmodf(t + 0.45f, 3.6f);
                     float k1 = ph < 0.9f ? sinf(ph / 0.9f * 3.14159265f) : 0, k2 = ph2 < 0.7f ? sinf(ph2 / 0.7f * 3.14159265f) : 0;
                     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -2303,6 +2348,10 @@ extern "C" void launcher_run(const char *root) {
                 }
                 ImGui::SetCursorPosX(x0);
                 if (menu_item("QUIT", true)) plat_quit();
+#ifdef __ANDROID__
+                ImGui::Dummy(ImVec2(0, 0));
+                ImGui::EndChild();
+#endif
                 g_menu_gap = 0.35f;
             } else if (page == SETTINGS) {
                 SettingsThemeScope settings_theme;
@@ -2310,8 +2359,8 @@ extern "C" void launcher_run(const char *root) {
                 // loaded game say so
                 float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;
 #ifdef __ANDROID__
-                w = ds.x * 0.94f;
-#endif  // (all the height: a slim margin)
+                w = ds.x * 0.88f, h = ds.y * 0.88f;  // (centred, a margin on every side)
+#endif
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
                                                           ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
                 ImVec2 wp = ImGui::GetWindowPos();
@@ -2380,6 +2429,9 @@ extern "C" void launcher_run(const char *root) {
                 SettingsThemeScope setup_theme;
 #endif
                 float sc = ds.y / 1080.0f, w = fminf(ds.x * 0.9f, 1500 * sc), h = ds.y - 2 * 18 * sc;
+#ifdef __ANDROID__
+                w = ds.x * 0.88f, h = ds.y * 0.88f;  // (as Settings: centred, a margin on every side)
+#endif
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + ds.x,
                                                           ImGui::GetWindowPos().y + ds.y), IM_COL32(0, 0, 0, 110));
                 ImVec2 wp = ImGui::GetWindowPos();
@@ -2656,7 +2708,11 @@ extern "C" void launcher_run(const char *root) {
             // status (lower left) and version (lower right) - not under the Settings / Game Files windows
             if (page == MAIN) {
             ImGui::PushFont(g_font_small);
+#ifdef __ANDROID__
+            ImGui::SetCursorPos(ImVec2(x0, ds.y - home_footer_h(hc)));
+#else
             ImGui::SetCursorPos(ImVec2(x0, ds.y - 118 * s));
+#endif
             if (status.empty()) {
 #ifdef __ANDROID__
                 const bool damaged = romfs_damaged(g_root);  // (romfs_check at setup: in place of "ready", in orange)
