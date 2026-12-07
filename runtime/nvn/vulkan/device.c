@@ -26,6 +26,25 @@
 VkG g_vk;
 static SDL_Window *window;
 static atomic_bool ui_ready;
+#ifdef __ANDROID__
+// The pipeline cache, one file per driver (from Swap2-Native: cache/vk_pipelines-<driver>.bin). One file for all threw
+// the whole cache away each time the player switched between a custom driver and the system's (the other driver's
+// file is incompatible: read, ignored, then overwritten). The name is the driver's cache UUID; the old single file is
+// still read once if it fits this driver, and removed after this driver's first save.
+static char pcache_path[96];
+static size_t g_pcache_loaded_bytes;  // (the file read at start: the autosave's first size to grow from)
+static const char *pcache_file(void) {
+    if (!pcache_path[0]) {
+        const uint8_t *u = g_vk.props.pipelineCacheUUID;
+        snprintf(pcache_path, sizeof pcache_path, "cache/vk_pipelines-%08x-%02x%02x%02x%02x%02x%02x%02x%02x.bin",
+                 g_vk.props.driverVersion, u[0], u[1], u[2], u[3], u[12], u[13], u[14], u[15]);
+    }
+    return pcache_path;
+}
+#define PCACHE_FILE pcache_file()
+#else
+#define PCACHE_FILE "cache/vk_pipelines.bin"
+#endif
 static VkDebugUtilsMessengerEXT messenger;
 
 // ================================================================== instance / device
@@ -1013,7 +1032,10 @@ static void create_device(void) {
     // pipeline cache: cache/vk_pipelines.bin (written by vk_pipeline_cache_save)
     size_t sz = 0;
     void *data = NULL;
-    FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
+    FILE *fp = fopen(PCACHE_FILE, "rb");
+#ifdef __ANDROID__
+    if (!fp) fp = fopen("cache/vk_pipelines.bin", "rb");  // (the single file of earlier versions: kept if it fits)
+#endif
     if (fp) {
 #ifdef __ANDROID__  // (a size cap and the public header checked: a file from another driver or a cut-off write)
         long length = -1;
@@ -1044,9 +1066,40 @@ static void create_device(void) {
         pc.initialDataSize = 0;
         VK_CHECK(vkCreatePipelineCache(g_vk.dev, &pc, NULL, &g_vk.pcache));
     }
+#ifdef __ANDROID__
+    g_pcache_loaded_bytes = pc.initialDataSize;
+    LOG("[vk-cache] %s: %zu KB\n", PCACHE_FILE, pc.initialDataSize >> 10);
+#endif
     free(data);
 }
 
+#ifdef __ANDROID__
+void vk_pipeline_cache_save(void) {
+    // (the saver thread, the background event and the shader preparation may each save: one at a time)
+    static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&save_lock);
+    char tmp[112];
+    snprintf(tmp, sizeof tmp, "%s.tmp", PCACHE_FILE);
+    size_t sz = 0;
+    void *data = NULL;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz && (data = malloc(sz)) &&
+        vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
+        mkdir("cache", 0755);
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            bool ok = fwrite(data, 1, sz, f) == sz;
+            fclose(f);
+            if (ok) {
+                remove(PCACHE_FILE);
+                rename(tmp, PCACHE_FILE);
+                remove("cache/vk_pipelines.bin");  // (the old single file: this driver's own is written now)
+            }
+        }
+    }
+    free(data);
+    pthread_mutex_unlock(&save_lock);
+}
+#else
 void vk_pipeline_cache_save(void) {
     size_t sz = 0;
     if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) return;
@@ -1062,6 +1115,65 @@ void vk_pipeline_cache_save(void) {
     }
     free(data);
 }
+#endif
+
+#ifdef __ANDROID__
+// The pipeline cache to disk now and then while it grows (an app is killed rather than exited, so quick_exit_handler
+// never saves it). The size query and the save - the driver serializes the whole cache, seconds for tens of MB - ran on
+// the event loop: touch and window events stood still for that long, and the driver held its cache lock against the
+// pipelines being made. From BOTWRecomp 5082a5e3: on a thread of its own at nice 10, every 30 s while the cache grew
+// more than 64 KB; a cache over 32 MB with under 1 MB new waits 150 s. "[vk-cache] saved" gives the size and the ms.
+#include <sys/resource.h>
+static pthread_mutex_t pcs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pcs_cond = PTHREAD_COND_INITIALIZER;
+static bool pcs_req, pcs_up;
+static size_t pcs_saved;  // (the cache's size at the last read or save)
+static uint64_t pcs_saved_ms;
+static void pcs_save_if_grown(void) {
+    if (!g_vk.dev || !g_vk.pcache) return;
+    uint64_t t0 = SDL_GetTicks();
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS) return;
+    if (!pcs_saved) pcs_saved = g_pcache_loaded_bytes;
+    size_t grown = sz > pcs_saved ? sz - pcs_saved : 0;
+    if (grown <= 65536) return;
+    if (pcs_saved_ms && sz >> 20 >= 32 && grown < (1u << 20) && t0 - pcs_saved_ms < 150000) return;
+    vk_pipeline_cache_save();
+    pcs_saved = sz;
+    pcs_saved_ms = SDL_GetTicks();
+    LOG("[vk-cache] saved %zu KB (+%zu KB) in %llu ms\n", sz >> 10, grown >> 10, (unsigned long long)(pcs_saved_ms - t0));
+}
+static void *pcache_saver(void *a) {
+    (void)a;
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    for (;;) {
+        pthread_mutex_lock(&pcs_lock);
+        while (!pcs_req) pthread_cond_wait(&pcs_cond, &pcs_lock);
+        pcs_req = false;
+        pthread_mutex_unlock(&pcs_lock);
+        pcs_save_if_grown();
+    }
+    return NULL;
+}
+static void pcache_autosave_poll(void) {
+    static uint64_t last;
+    uint64_t now = SDL_GetTicks();
+    if (!g_vk.dev || !g_vk.pcache || now - last <= 30000) return;
+    last = now;
+    if (!pcs_up) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pcache_saver, NULL) == 0) { pthread_detach(t); pcs_up = true; }
+    }
+    if (pcs_up) {
+        pthread_mutex_lock(&pcs_lock);
+        pcs_req = true;
+        pthread_cond_signal(&pcs_cond);
+        pthread_mutex_unlock(&pcs_lock);
+    } else {
+        pcs_save_if_grown();
+    }
+}
+#endif
 
 // ================================================================== swapchain
 static bool swapchain_readback = true;  // (Android: false where the surface can't be a transfer source)
@@ -2073,21 +2185,7 @@ int ui_run(void) {
         }
         menu_apply_window_requests(window);
 #ifdef __ANDROID__
-        {   // the pipeline cache to disk now and then while it grows: an app is killed rather than exited, so
-            // quick_exit_handler never saves it (every start compiled every shader again: missing objects at first)
-            static uint64_t last;
-            static size_t saved;
-            uint64_t now = SDL_GetTicks();
-            if (g_vk.dev && now - last > 30000) {
-                last = now;
-                size_t sz = 0;
-                if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz > saved + 65536) {
-                    vk_pipeline_cache_save();
-                    saved = sz;
-                    LOG("[vk] pipeline cache saved (%zu KB)\n", sz >> 10);
-                }
-            }
-        }
+        pcache_autosave_poll();  // (the pipeline cache to disk now and then, on its own thread)
 #endif
     }
 }
