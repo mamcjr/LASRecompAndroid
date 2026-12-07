@@ -675,6 +675,8 @@ void backend_texture_destroyed(NvnTexture *t) {
     if (b) {
         extern void vk_alias_texture_destroyed(NvnTexture *t);  // (exec.c copy aliases: a source's contents handed over)
         vk_alias_texture_destroyed(t);
+        extern void vk_dclear_forget(NvnTexture *t);  // (exec.c deferred clears)
+        vk_dclear_forget(t);
         live_remove(b);
         destroy_image(b);
         texture_snapshot_forget(b);
@@ -970,6 +972,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
 }
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
+    extern int g_dclear_n, g_dclear_attach;
+    extern void vk_dclear_access(NvnTexture *t);
+    if (g_dclear_n && !g_dclear_attach) vk_dclear_access(t);  // (exec.c: a clear deferred to its next use runs first)
     TexBackend *b = tex_backend(t);
     if (b->pending_rgba) upload_pending(b);
     if (for_render) b->gpu_owned = true;
