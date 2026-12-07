@@ -1816,6 +1816,7 @@ typedef struct {
     VkShaderModule vs_alt;  // (LARECOMP_VK_SHADOW_HALF: its vertex shader with the GPU's half conversion, shadow maps)
     int vs_alt_state;       // 0 not built, 1 built, 2 failed (vs_alt_lock)
     int8_t has_h2f;         // (its vertex shader converts halves bitwise: 0 unknown, 1 yes, 2 no)
+    struct Hz *hz;          // (LARECOMP_VK_HOIST: its fragment shader's per-draw constant arithmetic, evaluated here)
 #endif
 } Prog;
 
@@ -2024,11 +2025,264 @@ static bool wait_built(_Atomic int *state) {  // true: ready (state 1) within th
 static inline bool wait_built(_Atomic int *state) { (void)state; return false; }  // (skips as they were)
 #endif
 
+#ifdef __ANDROID__
+// ---- LARECOMP_VK_HOIST (Adreno 5xx: old_adreno; =1 / 0 elsewhere / there): the fragment shaders' arithmetic on constants only - the same for every
+// pixel of a draw (the lit pass: ~60-70 statements a shader, the blend of two light probes' coefficients, reciprocals of
+// constants) - computed here once per draw and read by the shader from a small buffer (binding 23, hzv_) instead of per
+// pixel. Measured first (the statements replaced by one of their operands): lit pass -1.6 ms, GPU -1.3 ms.
+// Which statements: main's top level only (inside its do { } while (false), not in any branch or loop), right side made
+// only of literals, fixed-offset constant buffer reads (cbN[i][j], N >= 1) and registers set the same way earlier at the
+// top level with no write to them in between (any write in a nested block ends that); operators + - * (uint, float),
+// 1.0f / x and the float functions below. Every such statement is evaluated here in order (register copies included);
+// those with float arithmetic are replaced by their value. Values: CPU single precision (fmaf for fma), the GPU's within
+// an ulp or two (its reciprocal) - colour only (fragment shaders that don't write depth).
+enum { HZ_LIT, HZ_FLIT, HZ_CB, HZ_REG, HZ_ASF, HZ_ASU, HZ_ADD, HZ_SUB, HZ_MUL, HZ_UNEG, HZ_FADD, HZ_FSUB, HZ_FMUL, HZ_FDIV,
+       HZ_FNEG, HZ_FMA, HZ_SAT, HZ_LOG2, HZ_EXP2, HZ_ABS, HZ_SQRT, HZ_RSQ, HZ_FMIN, HZ_FMAX };
+typedef struct { uint8_t op, cb; uint16_t a, b, c; uint32_t v; } HzNode;  // (a/b/c: child nodes; v: literal / offset / register)
+typedef struct { uint16_t root; uint8_t dst; int16_t out; } HzStmt;     // (out: slot in hzv_, -1: register only)
+typedef struct Hz { HzNode *n; HzStmt *s; int nn, ns, nout; } Hz;
+typedef struct { char *p; size_t n, cap; } HzSb;
+static void hz_put(HzSb *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void hz_str(HzSb *b, const char *s) { hz_put(b, s, strlen(s)); }
+typedef struct { const char *p; Hz *h; int cap; bool ok; } HzP;
+static int hz_node(HzP *x, HzNode n) {
+    if (x->h->nn >= x->cap) { x->ok = false; return 0; }
+    x->h->n[x->h->nn] = n;
+    return x->h->nn++;
+}
+static void hz_ws(HzP *x) { while (*x->p == ' ') x->p++; }
+static int hz_expr(HzP *x, int *ty);
+static int hz_prim(HzP *x, int *ty) {  // ty: 0 uint, 1 float
+    hz_ws(x);
+    const char *q = x->p;
+    *ty = 0;
+    if (!x->ok) return 0;
+    if (*q == '(') {
+        x->p++;
+        int r = hz_expr(x, ty);
+        hz_ws(x);
+        if (*x->p != ')') x->ok = false; else x->p++;
+        return r;
+    }
+    if (*q == '-') { x->p++; int t; int a = hz_prim(x, &t); *ty = t; return hz_node(x, (HzNode){t ? HZ_FNEG : HZ_UNEG, 0, (uint16_t)a, 0, 0, 0}); }
+    if (q[0] == 'r' && isdigit((unsigned char)q[1])) {
+        char *e; long r = strtol(q + 1, &e, 10);
+        if (r < 0 || r > 255 || isalnum((unsigned char)*e) || *e == '_') { x->ok = false; return 0; }
+        x->p = e;
+        return hz_node(x, (HzNode){HZ_REG, 0, 0, 0, 0, (uint32_t)r});
+    }
+    if (q[0] == 'c' && q[1] == 'b' && isdigit((unsigned char)q[2])) {
+        int k, i, j, u = 0;
+        if (sscanf(q, "cb%d[%d][%d]%n", &k, &i, &j, &u) != 3 || !u || k < 1 || k > 16 || i < 0 || i >= 4096 || j < 0 || j > 3) { x->ok = false; return 0; }
+        x->p += u;
+        return hz_node(x, (HzNode){HZ_CB, (uint8_t)k, 0, 0, 0, (uint32_t)(i * 16 + j * 4)});
+    }
+    if (isdigit((unsigned char)*q)) {
+        char *e;
+        if (q[0] == '0' && q[1] == 'x') {
+            unsigned long v = strtoul(q, &e, 16);
+            if (*e != 'u') { x->ok = false; return 0; }
+            x->p = e + 1;
+            return hz_node(x, (HzNode){HZ_LIT, 0, 0, 0, 0, (uint32_t)v});
+        }
+        const char *d = q; bool fl = false;
+        while (isdigit((unsigned char)*d) || *d == '.' || *d == 'e' || *d == 'E' || ((*d == '-' || *d == '+') && (d[-1] == 'e' || d[-1] == 'E'))) { if (!isdigit((unsigned char)*d)) fl = true; d++; }
+        if (*d == 'f' && fl) {
+            float f = strtof(q, NULL); uint32_t v; memcpy(&v, &f, 4);
+            x->p = d + 1; *ty = 1;
+            return hz_node(x, (HzNode){HZ_FLIT, 0, 0, 0, 0, v});
+        }
+        if (*d == 'u' && !fl) {
+            unsigned long v = strtoul(q, NULL, 10);
+            x->p = d + 1;
+            return hz_node(x, (HzNode){HZ_LIT, 0, 0, 0, 0, (uint32_t)v});
+        }
+        x->ok = false; return 0;
+    }
+    static const struct { const char *name; int op, nargs, argty, rty; } F[] = {
+        {"as_f(", HZ_ASF, 1, 0, 1}, {"as_u(", HZ_ASU, 1, 1, 0}, {"fma(", HZ_FMA, 3, 1, 1}, {"saturate(", HZ_SAT, 1, 1, 1},
+        {"log2(", HZ_LOG2, 1, 1, 1}, {"exp2(", HZ_EXP2, 1, 1, 1}, {"abs(", HZ_ABS, 1, 1, 1}, {"sqrt(", HZ_SQRT, 1, 1, 1},
+        {"inversesqrt(", HZ_RSQ, 1, 1, 1}, {"fmin(", HZ_FMIN, 2, 1, 1}, {"fmax(", HZ_FMAX, 2, 1, 1}};
+    for (size_t f = 0; f < sizeof F / sizeof F[0]; f++) {
+        size_t l = strlen(F[f].name);
+        if (strncmp(q, F[f].name, l)) continue;
+        x->p += l;
+        int arg[3] = {0, 0, 0};
+        for (int a = 0; a < F[f].nargs && x->ok; a++) {
+            int t;
+            arg[a] = hz_expr(x, &t);
+            if (t != F[f].argty) x->ok = false;
+            hz_ws(x);
+            if (a + 1 < F[f].nargs) { if (*x->p != ',') x->ok = false; else x->p++; }
+        }
+        hz_ws(x);
+        if (*x->p != ')') x->ok = false; else x->p++;
+        *ty = F[f].rty;
+        return hz_node(x, (HzNode){(uint8_t)F[f].op, 0, (uint16_t)arg[0], (uint16_t)arg[1], (uint16_t)arg[2], 0});
+    }
+    x->ok = false;
+    return 0;
+}
+static int hz_term(HzP *x, int *ty) {
+    int a = hz_prim(x, ty);
+    for (;;) {
+        hz_ws(x);
+        char c = *x->p;
+        if (!x->ok || (c != '*' && c != '/')) return a;
+        x->p++;
+        int t2, b = hz_prim(x, &t2);
+        if (t2 != *ty) { x->ok = false; return a; }
+        if (c == '/') {
+            if (!*ty || x->h->n[a].op != HZ_FLIT || x->h->n[a].v != 0x3f800000u) { x->ok = false; return a; }  // (1.0f / x only)
+            a = hz_node(x, (HzNode){HZ_FDIV, 0, (uint16_t)a, (uint16_t)b, 0, 0});
+        } else a = hz_node(x, (HzNode){(uint8_t)(*ty ? HZ_FMUL : HZ_MUL), 0, (uint16_t)a, (uint16_t)b, 0, 0});
+    }
+}
+static int hz_expr(HzP *x, int *ty) {
+    int a = hz_term(x, ty);
+    for (;;) {
+        hz_ws(x);
+        char c = *x->p;
+        if (!x->ok || (c != '+' && c != '-')) return a;
+        x->p++;
+        int t2, b = hz_term(x, &t2);
+        if (t2 != *ty) { x->ok = false; return a; }
+        a = hz_node(x, (HzNode){(uint8_t)(*ty ? (c == '+' ? HZ_FADD : HZ_FSUB) : (c == '+' ? HZ_ADD : HZ_SUB)), 0, (uint16_t)a, (uint16_t)b, 0, 0});
+    }
+}
+static int hz_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_HOIST"); on = e ? atoi(e) != 0 : old_adreno(); }
+    return on;
+}
+#define HZ_MAXOUT 256
+// The fragment shader's source with its constant-only statements read from hzv_ (NULL: nothing to do); *out its program
+static char *hz_rewrite(const char *src, Hz **out, int set) {
+    *out = NULL;
+    const char *m = strstr(src, "\nvoid main() {");
+    const char *d0 = m ? strstr(m, "\n  do {\n") : NULL;
+    if (!m || !d0 || strstr(src, "hzv_") || strstr(src, "binding = 23)")) return NULL;
+    Hz *h = calloc(1, sizeof *h);
+    int cap = 16384;
+    h->n = malloc(sizeof(HzNode) * (size_t)cap);
+    h->s = malloc(sizeof(HzStmt) * 2048);
+    bool U[256] = {0};
+    HzSb b = {0};
+    hz_put(&b, src, (size_t)(m - src));
+    hz_str(&b, set ? "\nlayout(std140, set = 1, binding = 23) uniform HZ { uvec4 hzv_[64]; };\n"
+                      : "\nlayout(std140, set = 0, binding = 23) uniform HZ { uvec4 hzv_[64]; };\n");
+    int depth = 0;  // (brace depth from main's body: 1 in main, 2 in its do { })
+    for (const char *q = m + 1; *q;) {
+        const char *eol = strchr(q, '\n');
+        size_t ln = eol ? (size_t)(eol - q + 1) : strlen(q);
+        int dst = -1, u = 0;
+        bool done = false;
+        if (sscanf(q, " r%d = %n", &dst, &u) == 1 && u && dst >= 0 && dst < 256 && ln > 2 && q[ln - (eol ? 2 : 1)] == ';') {
+            bool top = depth == 2 && q > d0;
+            bool isu = false;
+            if (top && h->ns < 2048) {
+                HzP x = {q + u, h, cap, true};
+                int nn0 = h->nn, ty;
+                int root = hz_expr(&x, &ty);
+                hz_ws(&x);
+                if (x.ok && *x.p == ';' && ty == 0) {
+                    bool regs_ok = true, any = false, arith = false;
+                    for (int i = nn0; i < h->nn; i++) {
+                        int op = h->n[i].op;
+                        if (op == HZ_REG) { if (!U[h->n[i].v]) regs_ok = false; any = true; }
+                        if (op == HZ_CB) any = true;
+                        if (op >= HZ_FADD) arith = true;
+                    }
+                    isu = regs_ok;  // (literals alone too: their value is known here)
+                    (void)any;
+                    if (isu) {
+                        HzStmt st = {(uint16_t)root, (uint8_t)dst, -1};
+                        if (arith && h->nout < HZ_MAXOUT) {
+                            st.out = (int16_t)h->nout++;
+                            char t[96];
+                            snprintf(t, sizeof t, "%.*shzv_[%d][%d];\n", u, q, st.out >> 2, st.out & 3);
+                            hz_str(&b, t);
+                            done = true;
+                        }
+                        h->s[h->ns++] = st;
+                    }
+                }
+                if (!isu) h->nn = nn0;
+            }
+            U[dst] = isu;
+        }
+        if (!done) hz_put(&b, q, ln);
+        for (size_t i = 0; i < ln; i++) depth += q[i] == '{' ? 1 : q[i] == '}' ? -1 : 0;
+        q += ln;
+    }
+    if (!h->nout) { free(b.p); free(h->n); free(h->s); free(h); return NULL; }
+    *out = h;
+    return b.p;
+}
+static float hz_f(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
+static uint32_t hz_u(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
+static uint32_t hz_eval(const Hz *h, int i, const uint32_t *R, const uint8_t *const cb[17], const uint32_t cbsz[17]) {
+    const HzNode *n = &h->n[i];
+    switch (n->op) {
+    case HZ_LIT: case HZ_FLIT: return n->v;
+    case HZ_CB: return cb[n->cb] && n->v + 4 <= cbsz[n->cb] ? *(const uint32_t *)(cb[n->cb] + n->v) : 0;
+    case HZ_REG: return R[n->v];
+    case HZ_ASF: case HZ_ASU: return hz_eval(h, n->a, R, cb, cbsz);
+    case HZ_ADD: return hz_eval(h, n->a, R, cb, cbsz) + hz_eval(h, n->b, R, cb, cbsz);
+    case HZ_SUB: return hz_eval(h, n->a, R, cb, cbsz) - hz_eval(h, n->b, R, cb, cbsz);
+    case HZ_MUL: return hz_eval(h, n->a, R, cb, cbsz) * hz_eval(h, n->b, R, cb, cbsz);
+    case HZ_UNEG: return 0u - hz_eval(h, n->a, R, cb, cbsz);
+    default: break;
+    }
+    float a = hz_f(hz_eval(h, n->a, R, cb, cbsz)), r;
+    switch (n->op) {
+    case HZ_FADD: r = a + hz_f(hz_eval(h, n->b, R, cb, cbsz)); break;
+    case HZ_FSUB: r = a - hz_f(hz_eval(h, n->b, R, cb, cbsz)); break;
+    case HZ_FMUL: r = a * hz_f(hz_eval(h, n->b, R, cb, cbsz)); break;
+    case HZ_FDIV: r = a / hz_f(hz_eval(h, n->b, R, cb, cbsz)); break;
+    case HZ_FNEG: r = -a; break;
+    case HZ_FMA: r = fmaf(a, hz_f(hz_eval(h, n->b, R, cb, cbsz)), hz_f(hz_eval(h, n->c, R, cb, cbsz))); break;
+    case HZ_SAT: r = a > 0.0f ? (a < 1.0f ? a : 1.0f) : 0.0f; break;
+    case HZ_LOG2: r = log2f(a); break;
+    case HZ_EXP2: r = exp2f(a); break;
+    case HZ_ABS: r = fabsf(a); break;
+    case HZ_SQRT: r = sqrtf(a); break;
+    case HZ_RSQ: r = 1.0f / sqrtf(a); break;
+    case HZ_FMIN: r = fminf(a, hz_f(hz_eval(h, n->b, R, cb, cbsz))); break;
+    case HZ_FMAX: r = fmaxf(a, hz_f(hz_eval(h, n->b, R, cb, cbsz))); break;
+    default: r = 0; break;
+    }
+    return hz_u(r);
+}
+#endif
+
 static void compile_program(void *arg) {
     Prog *p = arg;
     size_t nv = 0, nf = 0;
     uint32_t *sv = vk_glsl_to_spirv(p->vi->msl, STAGE_VERTEX, "vs", &nv);
+#ifdef __ANDROID__
+    char *hsrc = NULL;
+    if (sv && hz_on() && p->fi && p->fi->msl) {
+        Hz *h = NULL;
+        hsrc = hz_rewrite(p->fi->msl, &h, 1);
+        p->hz = h;
+        static int nlog;
+        if (h && nlog++ < 8) LOG("[hoist] fs %llx: %d per-draw values (%d statements evaluated on the CPU)\n",
+                                 (unsigned long long)p->code[1], h->nout, h->ns);
+    }
+    uint32_t *sf = sv ? vk_glsl_to_spirv(hsrc ? hsrc : p->fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
+    if (hsrc && sv && !sf) {  // (refused: the shader as it was)
+        free(p->hz->n); free(p->hz->s); free(p->hz); p->hz = NULL;
+        LOG("[hoist] fs %llx: rewritten shader refused, kept as is\n", (unsigned long long)p->code[1]);
+        sf = vk_glsl_to_spirv(p->fi->msl, STAGE_FRAGMENT, "fs", &nf);
+    }
+    free(hsrc);
+#else
     uint32_t *sf = sv ? vk_glsl_to_spirv(p->fi->msl, STAGE_FRAGMENT, "fs", &nf) : NULL;
+#endif
     if (!sv || !sf) { free(sv); free(sf); atomic_store(&p->state, 2); return; }
     p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
     p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
@@ -4703,6 +4957,60 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
 // viewport decision), or NULL.
 static float g_mirror_w;  // mirror mode's composite: its render target width (rscale[65].x; 0 otherwise)
 
+
+#ifdef __ANDROID__
+// (LARECOMP_VK_HOIST) the values for this draw, from the constant buffers as bound now (the guest memory the draw's own
+// copies are taken from at this moment); the same values as a recent draw of this submission: that copy (descriptor
+// sets reused)
+extern bool vk_is_adreno5xx(void);
+static VkSpan hz_values(Prog *p, int stage, ShaderInfo *si) {
+    static const uint32_t zero[256];
+    const Hz *h = stage == 1 ? p->hz : NULL;
+    if (!h) return vk_transient_copy(zero, sizeof zero, 256);
+    const uint8_t *cb[17] = {0};
+    uint32_t cbsz[17] = {0};
+    for (int k = 1; k < 17; k++) {
+        if (!(si->cbuf_mask & (1u << k))) continue;
+        uint64_t size = si->cbuf_size[k] ? si->cbuf_size[k] : 256;
+        if (k == 1) {
+            NvnShaderStage *ss = &st.program->stages[stage];
+            uint64_t sz = ss->const_size ? ss->const_size : 16;  // (the range cbuf_info binds)
+            if (sz < si->cbuf_size[1]) sz = si->cbuf_size[1];
+            if (vk_is_adreno5xx() && ss->const_size) sz = (ss->const_size + 255) & ~(uint64_t)255;
+            if (ss->code_addr) cb[1] = (const uint8_t *)(uintptr_t)(ss->code_addr + ss->const_offset);
+            cbsz[1] = (uint32_t)sz;
+            continue;
+        }
+        int idx = k - 3;
+        if (idx < 0 || idx >= 18) continue;
+        Range r = st.ubuf[stage][idx];
+        if (!r.addr) continue;
+        if ((si->cbuf_dynamic & (1u << k)) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
+        if (size > r.size && r.size) size = r.size;
+        cb[k] = (const uint8_t *)(uintptr_t)r.addr;
+        cbsz[k] = (uint32_t)size;
+    }
+    uint32_t R[256] = {0}, out[256];
+    for (int i = 0; i < h->ns; i++) {
+        uint32_t v = hz_eval(h, h->s[i].root, R, cb, cbsz);
+        R[h->s[i].dst] = v;
+        if (h->s[i].out >= 0) out[h->s[i].out] = v;
+    }
+    size_t used = (size_t)((h->nout + 3) & ~3);
+    memset(out + h->nout, 0, (256 - (size_t)h->nout) * 4);
+    static struct { uint64_t seq; uint32_t v[256]; VkSpan span; } c[16];
+    static int next;
+    uint64_t seq = vk_pending_seq();
+    for (int i = 0; i < 16; i++)
+        if (c[i].seq == seq && !memcmp(c[i].v, out, used * 4)) return c[i].span;
+    VkSpan sp = vk_transient_copy(out, 1024, 256);
+    c[next].seq = seq;
+    memcpy(c[next].v, out, sizeof out);
+    c[next].span = sp;
+    next = (next + 1) % 16;
+    return sp;
+}
+#endif
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii) {
 #ifdef __ANDROID__
@@ -4789,10 +5097,23 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
 #endif
+#ifdef __ANDROID__
+        if (b->set != set || b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+            (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX && b->binding != 23)) continue;  // (23: hoist)
+#else
         if (b->set != set || b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             (b->binding != 18 && b->binding != 19 && b->binding != GMAP_BUFFER_INDEX)) continue;
+#endif
         w[n] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b->binding,
                                       .descriptorCount = 1, .descriptorType = b->type};
+#ifdef __ANDROID__
+        if (b->binding == 23) {  // (LARECOMP_VK_HOIST) this draw's values of the fragment shader's constant arithmetic
+            bi[n] = ubo_span(hz_values(p, stage, si), 1024);
+            w[n].pBufferInfo = &bi[n];
+            n++;
+            continue;
+        }
+#endif
         if (b->binding == GMAP_BUFFER_INDEX) {  // (compute) this dispatch's fast-copy table: gfast_prepare
 #ifdef __ANDROID__
             bi[n] = ubo_span(gmap_copy(), sizeof gmap_tab);
