@@ -210,6 +210,37 @@ static bool xblk_parse(const char *q, XBlk *k) {
     return true;
 }
 static int reg_of(const char *s) { int r, u = 0; return sscanf(s, "r%d%n", &r, &u) == 1 && !s[u] ? r : -1; }
+static bool xdig(char c) { return c >= '0' && c <= '9'; }
+static bool xword(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || xdig(c); }
+// The registers an expression reads (r<N> words, at most max): the count, or -1 if it reads anything else by name (a
+// local, a function, an input...), or more than max registers. Numbers (0x1Fu, 3u, 1.5) are skipped whole.
+static int xexpr_regs(const char *e, int *regs, int max) {
+    int n = 0;
+    for (const char *p = e; *p;) {
+        if (xdig(*p) || (*p == '.' && xdig(p[1]))) {
+            while (xword(*p) || *p == '.') p++;
+            continue;
+        }
+        if (!xword(*p) || xdig(*p)) { p++; continue; }
+        const char *w = p;
+        while (xword(*p)) p++;
+        if (*w != 'r' || p - w < 2) return -1;
+        int r = 0;
+        for (const char *d = w + 1; d < p; d++) {
+            if (!xdig(*d)) return -1;
+            r = r * 10 + (*d - '0');
+        }
+        if (n == max) return -1;
+        regs[n++] = r;
+    }
+    return n;
+}
+static bool xexpr_reads(const char *e, int r) {  // (false only when e reads registers alone, r not among them)
+    int regs[8], n = xexpr_regs(e, regs, 8);
+    if (n < 0) return true;
+    for (int i = 0; i < n; i++) if (regs[i] == r) return true;
+    return false;
+}
 static bool imm16(const char *s, unsigned *v) { int u = 0; return sscanf(s, "0x%xu%n", v, &u) == 1 && !s[u] && *v < 0x10000; }
 static char *xmad_fuse(const char *src) {
     static int on = -1;
@@ -221,11 +252,12 @@ static char *xmad_fuse(const char *src) {
         XBlk k1, k2, k3;
         if (q[0] == ' ' && xblk_parse(q, &k1) && !k1.sign && !k1.psl && !k1.mrg && !k1.ext && !k1.wcc && k1.cc_full &&
             k1.sa == 0 && k1.sb == 0 && k1.dst >= 0 && xblk_parse(k1.end, &k2) && !k2.sign && !k2.ext && !k2.wcc) {
-            int rA = reg_of(k1.A), rC = reg_of(k1.C);
+            int rA = reg_of(k1.A);
             unsigned iv;
             // 2 blocks, immediate B
             if (rA >= 0 && imm16(k1.B, &iv) && !strcmp(k2.A, k1.A) && !strcmp(k2.B, k1.B) && k2.sa == 16 && k2.sb == 0 &&
-                k2.psl && !k2.mrg && k2.cc_full && reg_of(k2.C) == k1.dst && k2.dst >= 0 && k1.dst != rA && rC != k1.dst) {
+                k2.psl && !k2.mrg && k2.cc_full && reg_of(k2.C) == k1.dst && k2.dst >= 0 && k1.dst != rA &&
+                !xexpr_reads(k1.C, k1.dst)) {  // (C read after the first block wrote k1.dst: it must not read it)
                 char t[256];
                 sb_put(&b, k1.at, (size_t)(k1.end - k1.at));
                 snprintf(t, sizeof t, "    r%d = ((r%d * 0x%xu) + %s);\n", k2.dst, rA, iv, k1.C);
@@ -264,10 +296,13 @@ static char *xmad_fuse(const char *src) {
                     if (*z == ' ' && !strncmp(z, pat, strlen(pat))) { lo = z; break; }
                 if (lo && xblk_parse(lo, &k1) && !k1.sign && !k1.psl && !k1.mrg && !k1.ext && !k1.wcc && k1.cc_full &&
                     k1.dst == rT && k1.end <= q) {
-                    int rC = reg_of(k1.C);
-                    bool ok = rC != rT && rA != rT;
-                    char pa[16], pt[16], pc[16];
-                    snprintf(pa, sizeof pa, "r%d = ", rA); snprintf(pt, sizeof pt, "r%d = ", rT); snprintf(pc, sizeof pc, "r%d = ", rC);
+                    // (C read here, after the low half wrote rT and the code in between ran: registers only, none
+                    // of them rT nor written in between)
+                    int rcs[8], nc = xexpr_regs(k1.C, rcs, 8);
+                    bool ok = nc >= 0 && !xexpr_reads(k1.C, rT) && rA != rT;
+                    char pa[16], pt[16], pc[8][16];
+                    snprintf(pa, sizeof pa, "r%d = ", rA); snprintf(pt, sizeof pt, "r%d = ", rT);
+                    for (int i = 0; i < nc; i++) snprintf(pc[i], sizeof pc[i], "r%d = ", rcs[i]);
                     static const char *const kw[] = {"if (", "for (", "while", "else", "case ", "default:", "break;",
                                                      "continue;", "return", "do {", "switch", "discard", "#"};
                     int dep = 0;
@@ -275,8 +310,11 @@ static char *xmad_fuse(const char *src) {
                         if (*z == '{') dep++;
                         else if (*z == '}' && --dep < 0) ok = false;
                         if ((z[-1] == ' ' || z[-1] == '\n' || z[-1] == '{' || z[-1] == ';') &&
-                            (!strncmp(z, pa, strlen(pa)) || !strncmp(z, pt, strlen(pt)) || (rC >= 0 && !strncmp(z, pc, strlen(pc)))))
+                            (!strncmp(z, pa, strlen(pa)) || !strncmp(z, pt, strlen(pt))))
                             ok = false;
+                        for (int i = 0; i < nc && ok; i++)
+                            if ((z[-1] == ' ' || z[-1] == '\n' || z[-1] == '{' || z[-1] == ';') && !strncmp(z, pc[i], strlen(pc[i])))
+                                ok = false;
                         for (size_t k = 0; k < sizeof kw / sizeof kw[0] && ok; k++) if (!strncmp(z, kw[k], strlen(kw[k]))) ok = false;
                     }
                     if (ok && dep == 0) {
