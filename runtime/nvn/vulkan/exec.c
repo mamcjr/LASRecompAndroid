@@ -19,6 +19,8 @@
 #include "../../settings.h"
 #include "../../paths.h"
 #ifdef __ANDROID__
+#include <unistd.h>
+
 #include "../shader_prep.h"
 #endif
 
@@ -76,6 +78,7 @@ static uint64_t submit_seq;  // last submitted
 static uint64_t work_seq;
 static bool game_pending;
 static uint64_t last_submit_ns;  // (begin_pass: LARECOMP_VK_CHUNK_US)
+static void pipe_evict(void);    // (graphics pipelines: below)
 #endif
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool in_pass;
@@ -796,6 +799,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     cum_submits++;
     ring_retire();
     vk_collect_dead();
+#ifdef __ANDROID__
+    pipe_evict();
+#endif
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
@@ -2553,9 +2559,78 @@ typedef struct {
     PipeFx fx;
 } PipeKey;
 
+#ifdef __ANDROID__
+typedef struct {
+    PipeKey k;
+    uint64_t hash;
+    VkPipeline pipe;
+    _Atomic int state;   // 0 building, 1 ready, 2 failed
+    uint64_t used, seq;  // when it was last bound (the last submission's time: no clock read per draw), and that
+                         // submission (pipe_evict)
+    bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
+    uint64_t retry_ns;   // (failed for lack of memory) built again at its first use from then on, 0: never
+} Pipe;
+#else
 typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; } Pipe;  // state: 0 building, 1 ready, 2 failed
+#endif
 #define PIPE_TAB 8192
 static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
+#ifdef __ANDROID__
+static Pipe *last_pipeline;  // (draw_'s: the previous draw's, reused when nothing changed - pipe_evict leaves it alone)
+
+// Pipelines kept (from my other ports): on a Mali, and with 6 GB of RAM or less, at most this many, the ones unused
+// longest destroyed. A Mali driver keeps ~0.4 MB of the process's memory and a GPU mapping for each, and without
+// extended dynamic state every blend / depth / cull combination is a pipeline of its own: a Mali-G720 crashed after ~30
+// minutes at 5500 pipelines, 2.3 GB of malloc and 61k memory mappings in another game. One unused for 2 minutes, then
+// for 30 s, goes; built again (from the pipeline cache) at its next use, its draws skipped meanwhile as for a new one.
+// Those prepared before the game (prep_pipes) count once drawn. LARECOMP_PIPE_KEEP=<n> (0: never).
+static int pipe_keep(void) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *e = getenv("LARECOMP_PIPE_KEEP");
+        long ram_mb = (long)(sysconf(_SC_PHYS_PAGES) / 1024 * (sysconf(_SC_PAGESIZE) / 1024));
+        keep = e ? atoi(e) : (g_vk.props.vendorID == 0x13B5 || (ram_mb > 0 && ram_mb <= 6 * 1024)) ? 1500 : 0;
+        if (keep > 0) LOG("[vk] pipelines kept: at most %d (the least recently used ones destroyed)\n", keep);
+    }
+    return keep;
+}
+// A pipeline that failed for lack of memory (build_pipeline): pipe_evict frees the unused ones at once, whatever
+// pipe_keep says, and it is built again at its first use 5 s later. Before, the failure was for good: its draws were
+// dropped for the rest of the session.
+static _Atomic int pipe_oom;
+
+static void pipe_evict(void) {
+    static uint64_t next;
+    uint64_t now = SDL_GetTicksNS();
+    int keep = pipe_keep();
+    bool oom = atomic_exchange(&pipe_oom, 0) != 0;  // (out of memory: now, and down to 3/4 of the live ones)
+    if (!oom && (keep <= 0 || now < next)) return;
+    next = now + 10000000000ull;  // (every 10 s)
+    int live = 0;
+    for (int i = 0; i < PIPE_TAB; i++) {
+        Pipe *p = pipe_tab[i].pipe;
+        if (p && !p->evicted && atomic_load(&p->state) == 1) live++;
+    }
+    if (!oom && live <= keep) return;
+    uint64_t done = vk_completed_seq();
+    int target = oom ? live * 3 / 4 : keep * 4 / 5, gone = 0;
+    static const uint64_t ages[2] = {120000000000ull, 30000000000ull};  // (oldest first: unused 2 minutes, then 30 s)
+    for (int pass = 0; pass < 2 && live > target; pass++) {
+        for (int i = 0; i < PIPE_TAB && live > target; i++) {
+            Pipe *p = pipe_tab[i].pipe;
+            if (!p || p->evicted || p == last_pipeline || atomic_load(&p->state) != 1) continue;
+            if (p->used + ages[pass] > now || p->seq > done) continue;  // (used lately, or by work the GPU hasn't done)
+            vkDestroyPipeline(g_vk.dev, p->pipe, NULL);
+            p->pipe = VK_NULL_HANDLE;
+            atomic_store(&p->state, 0);
+            p->evicted = true;
+            live--, gone++;
+        }
+    }
+    static int nlog;
+    if (gone && nlog++ < 20) LOG("[vk] pipelines: %d unused ones destroyed, %d kept%s\n", gone, live, oom ? " (out of memory)" : "");
+}
+#endif
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
@@ -2722,9 +2797,32 @@ static void build_pipeline(void *arg) {
     }
 #endif
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
+#ifdef __ANDROID__
+    {   // LARECOMP_PIPE_FAIL_OOM=<n>: the n-th to (n+19)-th pipelines built fail once as out of device memory (a test of
+        // the retry; twenty, so some of them are drawn again)
+        static long fail_at = -1;
+        static _Atomic long built;
+        if (fail_at < 0) fail_at = getenv("LARECOMP_PIPE_FAIL_OOM") ? atol(getenv("LARECOMP_PIPE_FAIL_OOM")) : 0;
+        long nth = fail_at > 0 && r == VK_SUCCESS ? atomic_fetch_add(&built, 1) + 1 : 0;
+        if (nth && nth >= fail_at && nth < fail_at + 20) {
+            vkDestroyPipeline(g_vk.dev, pp->pipe, NULL);
+            pp->pipe = VK_NULL_HANDLE;
+            r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+#endif
     if (r != VK_SUCCESS) {
         static int n;
         if (n++ < 10) LOG("[vk] pipeline creation failed: %d\n", r);
+#ifdef __ANDROID__
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {  // (pipe_oom)
+            static int nm;
+            if (nm++ < 20) LOG("[vk] graphics pipeline vs %llx fs %llx: out of memory - unused pipelines freed, built again in 5 s\n",
+                               (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1]);
+            pp->retry_ns = SDL_GetTicksNS() + 5000000000ull;
+            atomic_store(&pipe_oom, 1);
+        }
+#endif
     }
 #ifdef __ANDROID__
     if (r == VK_SUCCESS && g_vk.exec_stats) {  // (LARECOMP_SHADER_STATS) one line per compiled stage
@@ -5392,7 +5490,9 @@ static void draw_(CmdRec *r, bool indexed) {
     memset(&pfx, 0, sizeof pfx);
     if (!VK_EDS) pipe_fx(&pfx, &fx);
     // ---- pipeline
+#ifndef __ANDROID__
     static Pipe *last_pipeline;
+#endif
     static int reuse = -1, verify;
     if (reuse < 0) {
         const char *e = getenv("LARECOMP_VK_PIPE_REUSE");
@@ -5452,6 +5552,19 @@ static void draw_(CmdRec *r, bool indexed) {
             pipe_tab[pslot].pipe = pp;
             run_job(build_pipeline, pp);
         }
+#ifdef __ANDROID__
+        else if (pp->evicted) {  // (destroyed by pipe_evict: built again)
+            pp->evicted = false;
+            run_job(build_pipeline, pp);
+        } else if (pp->retry_ns && SDL_GetTicksNS() >= pp->retry_ns && atomic_load(&pp->state) == 2) {  // (out of memory before)
+            static int nlog;
+            if (nlog++ < 20) LOG("[vk] graphics pipeline vs %llx fs %llx: built again (out of memory before)\n",
+                                 (unsigned long long)pp->k.prog->code[0], (unsigned long long)pp->k.prog->code[1]);
+            pp->retry_ns = 0;
+            atomic_store(&pp->state, 0);
+            run_job(build_pipeline, pp);
+        }
+#endif
         // Verification rebuilds the original key to detect missing invalidations during later device tests.
         if (hit && memcmp(&k, &last_pipeline->k, sizeof k)) {
             LOG("[vk] pipeline reuse: stale key detected\n");
@@ -5463,6 +5576,9 @@ static void draw_(CmdRec *r, bool indexed) {
     if (atomic_load(&pp->state) != 1 && !wait_built(&pp->state)) { stat_skipped++; return; }
     ss_enabled();
     if (ss_need(SS_PIPE, ss.pipe == pp->pipe)) { ss.pipe = pp->pipe; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe); }
+#ifdef __ANDROID__
+    pp->used = last_submit_ns, pp->seq = vk_pending_seq();  // (pipe_evict)
+#endif
     uint64_t prof_td_ = prof ? SDL_GetTicksNS() : 0;
     if (prof) prof_key += prof_td_ - prof_tk_;
 
