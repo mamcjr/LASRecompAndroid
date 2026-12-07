@@ -10,6 +10,8 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <time.h>
 #endif
 
 #include "../../paths.h"
@@ -45,6 +47,22 @@ static void create_instance(void) {
     const char *ext[16];
     uint32_t n_ext = 0;
     for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
+#ifdef __ANDROID__
+    {   // Vulkan 1.0 drivers (Adreno 5xx): vkGetPhysicalDeviceFeatures2 / Properties2 come from this extension
+        // (pick_device: vk10_query_aliases). Harmless on newer ones, where they are core.
+        uint32_t ni = 0;
+        vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
+        VkExtensionProperties *ie = calloc(ni ? ni : 1, sizeof *ie);
+        if (ie && vkEnumerateInstanceExtensionProperties(NULL, &ni, ie) >= 0) {
+            bool have = false, listed = false;
+            for (uint32_t i = 0; i < ni; i++)
+                have |= !strcmp(ie[i].extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+            for (uint32_t i = 0; i < n_ext; i++) listed |= !strcmp(ext[i], VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+            if (have && !listed) ext[n_ext++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+        }
+        free(ie);
+    }
+#endif
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -94,9 +112,16 @@ static bool has_ext(VkExtensionProperties *e, uint32_t n, const char *name) {
 //   CG_SYNC2  synchronization2 - Vulkan 1.0's barriers and submissions (sync1_*, below)
 //   CG_EDS    extended dynamic state - the states baked into each pipeline (exec.c PipeKey.fx)
 //   CG_DEMOTE / CG_TERM - only SPIR-V 1.6 (Vulkan 1.3) uses them; older SPIR-V's discard is OpKill (shaders.c)
-enum { CG_REQ, CG_RP, CG_SYNC2, CG_EDS, CG_DEMOTE, CG_TERM, CG_N };
+//   CG_TL     timeline semaphores - one fence per submission (tl_*, below; Vulkan 1.0 drivers: the Adreno 5xx's)
+//   CG_MIRROR mirror clamp to edge - mirrored repeat (textures.c)
+//   CG_I8 / CG_B8 / CG_SBL - int8, 8-bit storage, scalar layout: no shader declares them (taken where they are)
+// Vulkan 1.0 (the Snapdragon 835's Adreno 540, its own driver): VK_KHR_maintenance1 is required (the negative viewport
+// height, shader.h), and of the optional groups only CG_MIRROR is taken (the others' extensions need 1.1's); the
+// shaders are SPIR-V 1.0 without subgroup operations (shaders.c, maxwell_no_subgroup).
+enum { CG_REQ, CG_RP, CG_SYNC2, CG_EDS, CG_DEMOTE, CG_TERM, CG_TL, CG_MIRROR, CG_I8, CG_B8, CG_SBL, CG_N };
 static const char *const CG_WITHOUT[CG_N] = {"", "render passes", "Vulkan 1.0 barriers", "states baked into pipelines",
-                                             "not needed below 1.3", "not needed below 1.3"};
+                                             "not needed below 1.3", "not needed below 1.3", "fences per submission",
+                                             "mirrored repeat", "not used", "not used", "not used"};
 static const struct { const char *name; uint32_t below; uint8_t group; } COMPAT_EXT[] = {
     {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_API_VERSION_1_3, CG_RP},
     {VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, VK_API_VERSION_1_2, CG_RP},  // (dynamic rendering needs these two)
@@ -106,11 +131,12 @@ static const struct { const char *name; uint32_t below; uint8_t group; } COMPAT_
     {VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, VK_API_VERSION_1_3, CG_EDS},
     {VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME, VK_API_VERSION_1_3, CG_DEMOTE},
     {VK_KHR_SHADER_TERMINATE_INVOCATION_EXTENSION_NAME, VK_API_VERSION_1_3, CG_TERM},
-    {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_API_VERSION_1_2},
-    {VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2},
-    {VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_API_VERSION_1_2},
-    {VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, VK_API_VERSION_1_2},
-    {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME, VK_API_VERSION_1_2},
+    {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_API_VERSION_1_2, CG_TL},
+    {VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2, CG_I8},
+    {VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_API_VERSION_1_2, CG_B8},
+    {VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, VK_API_VERSION_1_2, CG_SBL},
+    {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME, VK_API_VERSION_1_2, CG_MIRROR},
+    {VK_KHR_MAINTENANCE1_EXTENSION_NAME, VK_API_VERSION_1_1},  // (Vulkan 1.0: the negative viewport height)
 };
 #define N_COMPAT_EXT (sizeof COMPAT_EXT / sizeof *COMPAT_EXT)
 static char g_compat_missing[512];  // (every one a rejected GPU lacked: the fatal message names them)
@@ -122,12 +148,8 @@ static bool compat_group(VkExtensionProperties *ep, uint32_t ne, uint32_t api, i
     return true;
 }
 
-// Whether a device below 1.3 has every extension it needs (missing ones logged)
+// Whether a device below 1.3 has every extension it needs (missing ones logged). Vulkan 1.0 included (Adreno 5xx).
 static bool compat_ok(VkPhysicalDevice pd, uint32_t api) {
-    if (api < VK_API_VERSION_1_1) {
-        snprintf(g_compat_missing, sizeof g_compat_missing, "Vulkan 1.1");
-        return false;
-    }
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
@@ -201,7 +223,145 @@ static VKAPI_ATTR void VKAPI_CALL sync1_timestamp(VkCommandBuffer cb, VkPipeline
                            : (s & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : sync1_stages(s, false);
     vkCmdWriteTimestamp(cb, (VkPipelineStageFlagBits)(f & -f), pool, q);  // (one stage: the earliest bit)
 }
-// (timeline values through VkTimelineSemaphoreSubmitInfo; a binary semaphore's value is ignored)
+// ---- timeline semaphores without them (Vulkan 1.0 drivers: the Adreno 540's own, Snapdragon 835). The backend has
+// one timeline, g_vk.timeline, that each submission signals with its number (exec.c vk_submit_extra), all on the one
+// queue. Without the feature g_vk.timeline is a binary semaphore the driver never sees (sync1_submit leaves it out):
+// a submission signalling it gets a fence instead, kept in submission order, and the timeline's value is the highest
+// number whose fence is signalled. vkWaitSemaphores / vkGetSemaphoreCounterValue / vkSignalSemaphore become tl_*
+// (compat_aliases). A fence is reset for reuse only when no thread waits on one (tl_waiters).
+#define TL_RING 128
+#define TL_SPARE (TL_RING * 4)
+static pthread_mutex_t tl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { VkFence fence; uint64_t value; } tl_ring[TL_RING];
+static unsigned tl_head, tl_count;  // pending submissions, tl_ring[tl_head] the oldest
+static uint64_t tl_done;            // the timeline's value
+static VkFence tl_free[TL_SPARE], tl_retired[TL_SPARE];
+static unsigned tl_nfree, tl_nretired, tl_waiters;
+
+static void tl_poll_locked(void) {
+    while (tl_count) {
+        VkFence f = tl_ring[tl_head].fence;
+        if (vkGetFenceStatus(g_vk.dev, f) != VK_SUCCESS) break;  // (not yet, or device lost: the waits report it)
+        if (tl_ring[tl_head].value > tl_done) tl_done = tl_ring[tl_head].value;
+        if (tl_nretired < TL_SPARE) tl_retired[tl_nretired++] = f;  // (else left alone: a waiter may hold it)
+        tl_head = (tl_head + 1) % TL_RING;
+        tl_count--;
+    }
+}
+
+static VkFence tl_fence_locked(void) {
+    if (!tl_nfree && tl_nretired && !tl_waiters) {
+        if (vkResetFences(g_vk.dev, tl_nretired, tl_retired) == VK_SUCCESS) {
+            memcpy(tl_free, tl_retired, tl_nretired * sizeof *tl_retired);
+            tl_nfree = tl_nretired;
+        }
+        tl_nretired = 0;
+    }
+    if (tl_nfree) return tl_free[--tl_nfree];
+    VkFenceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(g_vk.dev, &ci, NULL, &f));
+    return f;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tl_value(VkDevice dev, VkSemaphore s, uint64_t *v) {
+    (void)dev, (void)s;
+    pthread_mutex_lock(&tl_lock);
+    tl_poll_locked();
+    *v = tl_done;
+    pthread_mutex_unlock(&tl_lock);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tl_signal(VkDevice dev, const VkSemaphoreSignalInfo *si) {
+    (void)dev;
+    pthread_mutex_lock(&tl_lock);
+    if (si->value > tl_done) tl_done = si->value;
+    pthread_mutex_unlock(&tl_lock);
+    return VK_SUCCESS;
+}
+
+// (the backend waits on its one timeline: the highest value asked, for WAIT_ANY too)
+static VKAPI_ATTR VkResult VKAPI_CALL tl_wait(VkDevice dev, const VkSemaphoreWaitInfo *wi, uint64_t timeout) {
+    uint64_t target = 0;
+    for (uint32_t i = 0; i < wi->semaphoreCount; i++) if (wi->pValues[i] > target) target = wi->pValues[i];
+    uint64_t start = SDL_GetTicksNS();
+    for (;;) {
+        pthread_mutex_lock(&tl_lock);
+        tl_poll_locked();
+        if (tl_done >= target) { pthread_mutex_unlock(&tl_lock); return VK_SUCCESS; }
+        uint64_t spent = SDL_GetTicksNS() - start;
+        if (spent >= timeout) { pthread_mutex_unlock(&tl_lock); return VK_TIMEOUT; }
+        VkFence f = VK_NULL_HANDLE;
+        for (unsigned k = 0; k < tl_count && !f; k++) {
+            unsigned j = (tl_head + k) % TL_RING;
+            if (tl_ring[j].value >= target) f = tl_ring[j].fence;
+        }
+        if (f) tl_waiters++;
+        pthread_mutex_unlock(&tl_lock);
+        if (!f) {  // (not submitted yet: another thread will)
+            struct timespec ts = {0, 200000};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, timeout - spent);
+        pthread_mutex_lock(&tl_lock);
+        tl_waiters--;
+        pthread_mutex_unlock(&tl_lock);
+        if (r != VK_SUCCESS) return r;  // (VK_TIMEOUT, VK_ERROR_DEVICE_LOST)
+    }
+}
+
+// The submission through 1.0's vkQueueSubmit when the timeline is emulated: its fence, in order
+static VkResult tl_submit(VkQueue queue, uint32_t n, const VkSubmitInfo *s, VkFence fence, uint64_t value) {
+    pthread_mutex_lock(&tl_lock);
+    while (tl_count == TL_RING) {  // (a full ring: the oldest submission first)
+        VkFence oldest = tl_ring[tl_head].fence;
+        VkResult w = vkWaitForFences(g_vk.dev, 1, &oldest, VK_TRUE, UINT64_MAX);
+        if (w != VK_SUCCESS) { pthread_mutex_unlock(&tl_lock); return w; }
+        tl_poll_locked();
+    }
+    VkFence f = tl_fence_locked();
+    VkResult r;
+    if (fence == VK_NULL_HANDLE) r = vkQueueSubmit(queue, n, s, f);
+    else {  // (the caller's own fence on the work, ours right after it)
+        r = vkQueueSubmit(queue, n, s, fence);
+        if (r == VK_SUCCESS) r = vkQueueSubmit(queue, 0, NULL, f);
+    }
+    if (r == VK_SUCCESS) {
+        unsigned j = (tl_head + tl_count) % TL_RING;
+        tl_ring[j].fence = f;
+        tl_ring[j].value = value;
+        tl_count++;
+    } else if (tl_nfree < TL_SPARE) tl_free[tl_nfree++] = f;
+    pthread_mutex_unlock(&tl_lock);
+    return r;
+}
+
+// Vulkan 1.0 without VK_KHR_get_physical_device_properties2: the 1.0 queries; the chained structures stay as the
+// caller zeroed them (every feature they hold: off)
+static VKAPI_ATTR void VKAPI_CALL features2_v10(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) {
+    vkGetPhysicalDeviceFeatures(pd, &f->features);
+}
+static VKAPI_ATTR void VKAPI_CALL properties2_v10(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    vkGetPhysicalDeviceProperties(pd, &p->properties);
+}
+static bool vk10_no_props2;  // (create_device: then the features go in pEnabledFeatures, not a VkPhysicalDeviceFeatures2)
+static void vk10_query_aliases(void) {  // (pick_device, a Vulkan 1.0 device: before any *2 query)
+    vk10_no_props2 = false;
+    if (vkGetPhysicalDeviceFeatures2KHR && vkGetPhysicalDeviceProperties2KHR) {
+        vkGetPhysicalDeviceFeatures2 = vkGetPhysicalDeviceFeatures2KHR;
+        vkGetPhysicalDeviceProperties2 = vkGetPhysicalDeviceProperties2KHR;
+    } else {
+        LOG("[vk-cap] no VK_KHR_get_physical_device_properties2: Vulkan 1.0 queries only\n");
+        vk10_no_props2 = true;
+        vkGetPhysicalDeviceFeatures2 = features2_v10;
+        vkGetPhysicalDeviceProperties2 = properties2_v10;
+    }
+}
+
+// (timeline values through VkTimelineSemaphoreSubmitInfo; a binary semaphore's value is ignored. With the timeline
+// emulated, g_vk.timeline is left out and its value goes to tl_submit's fence)
 #define SYNC1_MAX 8
 static VKAPI_ATTR VkResult VKAPI_CALL sync1_submit(VkQueue queue, uint32_t n, const VkSubmitInfo2 *si, VkFence fence) {
     if (n > SYNC1_MAX) n = SYNC1_MAX;  // (the backend submits one at a time)
@@ -211,28 +371,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL sync1_submit(VkQueue queue, uint32_t n, co
     uint64_t wval[SYNC1_MAX][SYNC1_MAX], sval[SYNC1_MAX][SYNC1_MAX];
     VkPipelineStageFlags wst[SYNC1_MAX][SYNC1_MAX];
     VkCommandBuffer cbs[SYNC1_MAX][SYNC1_MAX];
+    bool emul = g_vk.tl_emul, tl_sig = false;
+    uint64_t tl_val = 0;
     for (uint32_t i = 0; i < n; i++) {
         const VkSubmitInfo2 *a = &si[i];
-        uint32_t nw = a->waitSemaphoreInfoCount < SYNC1_MAX ? a->waitSemaphoreInfoCount : SYNC1_MAX;
+        uint32_t aw = a->waitSemaphoreInfoCount < SYNC1_MAX ? a->waitSemaphoreInfoCount : SYNC1_MAX;
         uint32_t nc = a->commandBufferInfoCount < SYNC1_MAX ? a->commandBufferInfoCount : SYNC1_MAX;
-        uint32_t ns = a->signalSemaphoreInfoCount < SYNC1_MAX ? a->signalSemaphoreInfoCount : SYNC1_MAX;
-        for (uint32_t j = 0; j < nw; j++) {
-            wsem[i][j] = a->pWaitSemaphoreInfos[j].semaphore;
-            wval[i][j] = a->pWaitSemaphoreInfos[j].value;
-            wst[i][j] = sync1_stages(a->pWaitSemaphoreInfos[j].stageMask, false);
+        uint32_t as = a->signalSemaphoreInfoCount < SYNC1_MAX ? a->signalSemaphoreInfoCount : SYNC1_MAX;
+        uint32_t nw = 0, ns = 0;
+        for (uint32_t j = 0; j < aw; j++) {
+            if (emul && a->pWaitSemaphoreInfos[j].semaphore == g_vk.timeline) {  // (one queue: in order anyway)
+                static int once;
+                if (!once++) LOG("[vk] emulated timeline: a wait on it left out (one queue)\n");
+                continue;
+            }
+            wsem[i][nw] = a->pWaitSemaphoreInfos[j].semaphore;
+            wval[i][nw] = a->pWaitSemaphoreInfos[j].value;
+            wst[i][nw++] = sync1_stages(a->pWaitSemaphoreInfos[j].stageMask, false);
         }
         for (uint32_t j = 0; j < nc; j++) cbs[i][j] = a->pCommandBufferInfos[j].commandBuffer;
-        for (uint32_t j = 0; j < ns; j++) {
-            ssem[i][j] = a->pSignalSemaphoreInfos[j].semaphore;
-            sval[i][j] = a->pSignalSemaphoreInfos[j].value;
+        for (uint32_t j = 0; j < as; j++) {
+            if (emul && a->pSignalSemaphoreInfos[j].semaphore == g_vk.timeline) {
+                tl_sig = true;
+                if (a->pSignalSemaphoreInfos[j].value > tl_val) tl_val = a->pSignalSemaphoreInfos[j].value;
+                continue;
+            }
+            ssem[i][ns] = a->pSignalSemaphoreInfos[j].semaphore;
+            sval[i][ns++] = a->pSignalSemaphoreInfos[j].value;
         }
         tl[i] = (VkTimelineSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                                                 .waitSemaphoreValueCount = nw, .pWaitSemaphoreValues = wval[i],
                                                 .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sval[i]};
-        s[i] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &tl[i], .waitSemaphoreCount = nw,
+        s[i] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = emul ? NULL : &tl[i], .waitSemaphoreCount = nw,
                               .pWaitSemaphores = wsem[i], .pWaitDstStageMask = wst[i], .commandBufferCount = nc,
                               .pCommandBuffers = cbs[i], .signalSemaphoreCount = ns, .pSignalSemaphores = ssem[i]};
     }
+    if (tl_sig) return tl_submit(queue, n, s, fence, tl_val);
     return vkQueueSubmit(queue, n, s, fence);
 }
 
@@ -271,6 +445,11 @@ static void compat_aliases(void) {  // (after volkLoadDevice)
         vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
         vkSignalSemaphore = vkSignalSemaphoreKHR;
     }
+    if (g_vk.tl_emul) {  // (no timeline semaphores: fences per submission, tl_*; sync2 is off then, so sync1_submit)
+        vkWaitSemaphores = tl_wait;
+        vkGetSemaphoreCounterValue = tl_value;
+        vkSignalSemaphore = tl_signal;
+    }
     if (!g_vk.sync2) {  // (the backend's synchronization2 calls, translated: sync1_*)
         vkCmdPipelineBarrier2 = sync1_barrier;
         vkQueueSubmit2 = sync1_submit;
@@ -298,9 +477,9 @@ static void pick_device(void) {
     int want = getenv("LARECOMP_GPU") ? atoi(getenv("LARECOMP_GPU")) : -1, best = -1, best_score = -1;
     uint32_t best_queue = UINT32_MAX;
     bool have_api = false;
-    // LARECOMP_VK_API=1.1 / 1.2 (test): use a newer device as that version - the extensions' path on a phone at hand
-    // (drivers keep listing the extensions their version promoted); 1.0: as a driver too old, for its error and the
-    // driver dialog (platform/android.c driver_error_dialog)
+    // LARECOMP_VK_API=1.0 / 1.1 / 1.2 (test): use a newer device as that version - the extensions' path on a phone at
+    // hand (drivers keep listing the extensions their version promoted); 1.0: the Adreno 5xx's path (no timeline
+    // semaphores, SPIR-V 1.0 without subgroups)
     const char *force = getenv("LARECOMP_VK_API");
     uint32_t cap = force && !strcmp(force, "1.1") ? VK_API_VERSION_1_1 : force && !strcmp(force, "1.2") ? VK_API_VERSION_1_2
                  : force && !strcmp(force, "1.0") ? VK_API_VERSION_1_0 : 0;
@@ -339,15 +518,16 @@ static void pick_device(void) {
     if (best < 0 && have_api)
         FATAL("No Vulkan GPU has a graphics+compute queue that can present to the screen. Check the selected driver.\n");
     if (best < 0)
-        FATAL("This phone's Vulkan driver is too old for the game: it needs Vulkan 1.3, or 1.1 / 1.2 with extensions "
+        FATAL("This phone's Vulkan driver is too old for the game: it needs Vulkan 1.3, or 1.0 / 1.1 / 1.2 with extensions "
               "(missing: %s). Check the selected driver and report your phone model and Android version.\n",
-              g_compat_missing[0] ? g_compat_missing : "Vulkan 1.1");
+              g_compat_missing[0] ? g_compat_missing : "?");
     g_vk.phys = pd[best];
     free(pd);
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     g_vk.qfam = best_queue;
     uint32_t api = cap && g_vk.props.apiVersion > cap ? cap : g_vk.props.apiVersion;
     g_vk.api = api < VK_API_VERSION_1_3 ? VK_MAKE_API_VERSION(0, 1, VK_API_VERSION_MINOR(api), 0) : VK_API_VERSION_1_3;
+    if (g_vk.api < VK_API_VERSION_1_1) vk10_query_aliases();  // (Vulkan 1.0: Features2 / Properties2 from the extension)
     LOG("[vk] using %s (Vulkan %u.%u%s)\n", g_vk.props.deviceName, VK_API_VERSION_MAJOR(g_vk.api),
         VK_API_VERSION_MINOR(g_vk.api), g_vk.api < VK_API_VERSION_1_3 ? " with extensions for 1.3" : "");
 }
@@ -450,10 +630,13 @@ static void create_device(void) {
     bool cg[CG_N];
     for (int g = 0; g < CG_N; g++) cg[g] = g_vk.api >= VK_API_VERSION_1_3 || compat_group(ep, ne, g_vk.api, g);
     if (g_vk.api < VK_API_VERSION_1_3) cg[CG_RP] &= !no_dr, cg[CG_SYNC2] &= !no_s2, cg[CG_EDS] &= !no_eds;
+    if (g_vk.api < VK_API_VERSION_1_1)  // (Vulkan 1.0: the other groups' extensions depend on 1.1's - none taken)
+        for (int g = 0; g < CG_N; g++) if (g != CG_REQ && g != CG_MIRROR) cg[g] = false;
     for (size_t i = 0; i < N_COMPAT_EXT; i++)
         if (g_vk.api < COMPAT_EXT[i].below && cg[COMPAT_EXT[i].group]) ext[n_ext++] = COMPAT_EXT[i].name;
     // (VkPhysicalDeviceDriverProperties: core from 1.2, before that its own extension, only queried)
     bool driver_props = g_vk.api >= VK_API_VERSION_1_2 || has_ext(ep, ne, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+    g_vk.driver_props = driver_props;
 #endif
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 #ifdef __ANDROID__
@@ -481,6 +664,7 @@ static void create_device(void) {
         LOG("[vk-cap] external memory host left out: the heap through CPU copies (LARECOMP_VK_HOST_IMPORT=1: import)\n");
         g_vk.host_import = false;
     }
+    if (g_vk.api < VK_API_VERSION_1_1) g_vk.host_import = false;  // (it needs 1.1's external memory)
 #endif
     if (g_vk.host_import) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     bool fault = has_ext(ep, ne, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);  // device-lost diagnostics (vk_device_fault_report)
@@ -536,8 +720,16 @@ static void create_device(void) {
                                                   .pNext = &q_sbl};
     if (g_vk.api < VK_API_VERSION_1_3) {  // (the 1.3 extensions' there, then 1.2's own 11 / 12 or 1.1's extensions')
         h12.pNext = NULL;
-        void *q = g_vk.api >= VK_API_VERSION_1_2 ? (void *)&h11 : (void *)&q_b16;
+        void *q = NULL;
 #define QCHAIN(on, s) do { if (on) { (s).pNext = q; q = &(s); } } while (0)
+        if (g_vk.api >= VK_API_VERSION_1_2) q = &h11;
+        else {  // (only the structures of the extensions there: a 1.0 driver knows none it lacks)
+            QCHAIN(cg[CG_TL], q_tl);
+            QCHAIN(cg[CG_I8], q_i8);
+            QCHAIN(cg[CG_B8], q_b8);
+            QCHAIN(cg[CG_SBL], q_sbl);
+            QCHAIN(g_vk.api >= VK_API_VERSION_1_1, q_b16);  // (core in 1.1)
+        }
         QCHAIN(cg[CG_RP], q_dr);
         QCHAIN(cg[CG_SYNC2], q_s2);
         QCHAIN(cg[CG_EDS], q_eds);
@@ -563,12 +755,18 @@ static void create_device(void) {
             h12.storageBuffer8BitAccess = q_b8.storageBuffer8BitAccess;
             h12.uniformAndStorageBuffer8BitAccess = q_b8.uniformAndStorageBuffer8BitAccess;
             h12.scalarBlockLayout = q_sbl.scalarBlockLayout;
-            h12.samplerMirrorClampToEdge = VK_TRUE;  // (its extension has no feature bit: compat_ok found it)
+            h12.samplerMirrorClampToEdge = cg[CG_MIRROR];  // (its extension has no feature bit)
         }
     }
+    // No timeline semaphores (Vulkan 1.0 / 1.1 drivers without VK_KHR_timeline_semaphore: the Adreno 540's own): one
+    // fence per submission (tl_*), and the submissions through sync1_submit, which leaves the timeline out
+    g_vk.tl_emul = !h12.timelineSemaphore;
+    if (g_vk.tl_emul) LOG("[vk] no timeline semaphores: fences per submission\n");
+    g_vk.mirror_clamp = h12.samplerMirrorClampToEdge;
+    if (!g_vk.mirror_clamp) LOG("[vk] no mirror clamp to edge: mirrored repeat\n");
     // Without synchronization2: Vulkan 1.0's barriers and submissions (sync1_*). Without extended dynamic state: the
     // states baked into each pipeline (exec.c). On 1.3 both are core: only the test switches leave them out.
-    g_vk.sync2 = h13.synchronization2 && !no_s2;
+    g_vk.sync2 = h13.synchronization2 && !no_s2 && !g_vk.tl_emul;
     g_vk.eds = (g_vk.api >= VK_API_VERSION_1_3 || (cg[CG_EDS] && q_eds.extendedDynamicState && q_eds2.extendedDynamicState2)) && !no_eds;
     if (!g_vk.sync2) LOG("[vk] no synchronization2%s: Vulkan 1.0 barriers and submissions\n", no_s2 ? " (LARECOMP_NO_SYNC2)" : "");
     if (!g_vk.eds) LOG("[vk] no extended dynamic state%s: states baked into pipelines\n", no_eds ? " (LARECOMP_NO_EDS)" : "");
@@ -602,6 +800,24 @@ static void create_device(void) {
         LOG("[vk-cap] storage range %llu MB, storage offset alignment %llu, memory types%s\n",
             (unsigned long long)(g_vk.props.limits.maxStorageBufferRange >> 20),
             (unsigned long long)g_vk.props.limits.minStorageBufferOffsetAlignment, types);
+    }
+    {   // subgroups: the translator's SHFL / lane use them in fragment shaders (vertex shaders never shuffle); without
+        // them in that stage, maxwell_no_subgroup (Adreno 540 on Qualcomm's driver: compute only). Drivers whose
+        // subgroups lack only the vertex stage (some Qualcomm, PowerVR, Mali) keep them, and their shader cache.
+        VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkShaderStageFlags st = 0;
+        VkSubgroupFeatureFlags ops = 0;
+        if (g_vk.api >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
+            vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+            st = sg.supportedStages, ops = sg.supportedOperations;
+        }
+        VkShaderStageFlags need_st = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkSubgroupFeatureFlags need_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+                                          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+        g_vk.no_subgroup = (st & need_st) != need_st || (ops & need_ops) != need_ops;
+        LOG("[vk-cap] subgroups: size %u, stages %#x, operations %#x%s\n", sg.subgroupSize, (unsigned)st, (unsigned)ops,
+            g_vk.no_subgroup ? ": shuffles emulated (quad derivatives)" : "");
     }
     const char *missing = vk_missing_backend_feature(&h11, &h12, &h13);
     if (missing) FATAL("Vulkan driver on %s lacks a feature required by this renderer: %s.\n"
@@ -642,6 +858,10 @@ static void create_device(void) {
         f13.dynamicRendering = g_vk.dyn_render;
         f13.synchronization2 = g_vk.sync2;
         f12.storageBuffer8BitAccess = h12.storageBuffer8BitAccess;
+        // (optional now: the timeline emulated without it, mirrored repeat for mirror clamp, scalar layout unused)
+        f12.timelineSemaphore = h12.timelineSemaphore;
+        f12.samplerMirrorClampToEdge = h12.samplerMirrorClampToEdge;
+        f12.scalarBlockLayout = h12.scalarBlockLayout;
         // device addresses: shaders reach the heap placed in GPU memory through a pointer where a storage buffer's
         // range can't cover it (exec.c vk_heap_place; Turnip on Adreno 7xx: 128 MB). Required from Vulkan 1.3 on.
         g_vk.bda = g_vk.api >= VK_API_VERSION_1_2 && h12.bufferDeviceAddress && g_vk.map_placed;
@@ -674,7 +894,7 @@ static void create_device(void) {
                                                 .uniformAndStorageBuffer8BitAccess = h12.uniformAndStorageBuffer8BitAccess,
                                                 .pNext = &e_i8};
     VkPhysicalDeviceScalarBlockLayoutFeatures e_sbl = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
-                                                       .scalarBlockLayout = VK_TRUE, .pNext = &e_b8};
+                                                       .scalarBlockLayout = h12.scalarBlockLayout, .pNext = &e_b8};
     VkPhysicalDevice16BitStorageFeatures e_b16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
                                                   .storageBuffer16BitAccess = h11.storageBuffer16BitAccess, .pNext = &e_sbl};
     if (g_vk.api < VK_API_VERSION_1_3) {
@@ -686,9 +906,15 @@ static void create_device(void) {
         ECHAIN(g_vk.eds, e_eds2);
         ECHAIN(h13.shaderDemoteToHelperInvocation, e_dem);
         ECHAIN(h13.shaderTerminateInvocation, e_term);
+        if (g_vk.api < VK_API_VERSION_1_2) {  // (1.1's extensions: only those enabled; 1.0: 16-bit storage isn't core)
+            ECHAIN(cg[CG_TL] && h12.timelineSemaphore, e_tl);
+            ECHAIN(cg[CG_I8], e_i8);
+            ECHAIN(cg[CG_B8], e_b8);
+            ECHAIN(cg[CG_SBL] && h12.scalarBlockLayout, e_sbl);
+            ECHAIN(g_vk.api >= VK_API_VERSION_1_1, e_b16);
+        }
 #undef ECHAIN
-        e_tl.pNext = x;
-        void *head = &e_b16;
+        void *head = x;
         if (g_vk.api >= VK_API_VERSION_1_2) {
             f12.pNext = x;  // (f11 -> f12 -> the 1.3 extensions'; f13 left out)
             head = &f11;
@@ -750,6 +976,12 @@ static void create_device(void) {
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+#ifdef __ANDROID__
+    if (g_vk.api < VK_API_VERSION_1_1 && vk10_no_props2) {  // (VkPhysicalDeviceFeatures2 needs that extension)
+        di.pNext = f.pNext;
+        di.pEnabledFeatures = &f.features;
+    }
+#endif
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
 #ifdef __ANDROID__
     volkLoadDevice(g_vk.dev);
@@ -770,6 +1002,9 @@ static void create_device(void) {
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
     VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+#ifdef __ANDROID__
+    if (g_vk.tl_emul) si.pNext = NULL;  // (a binary semaphore standing for the timeline, never submitted: tl_*)
+#endif
     VK_CHECK(vkCreateSemaphore(g_vk.dev, &si, NULL, &g_vk.timeline));
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g_vk.qfam};
@@ -1724,15 +1959,28 @@ void ui_window_init(void) {
 SDL_Window *ui_window(void) { return window; }
 
 #ifdef __ANDROID__
+// The driver's identity. Without VkPhysicalDeviceDriverProperties (a Vulkan 1.0 driver lacking
+// VK_KHR_driver_properties: the Adreno 5xx's own) from the vendor: Qualcomm's is the only one there (Turnip has it).
+void vk_driver_properties(VkPhysicalDeviceDriverProperties *d) {
+    *d = (VkPhysicalDeviceDriverProperties){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    if (!g_vk.phys) return;
+    if (g_vk.driver_props) {
+        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = d};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+    } else if (g_vk.props.vendorID == 0x5143) {
+        d->driverID = VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        snprintf(d->driverName, sizeof d->driverName, "Qualcomm");
+    } else snprintf(d->driverName, sizeof d->driverName, "unknown");
+}
+
 // For the performance overlay (ui/perf_overlay.mm): the GPU and its driver, short ("Adreno (TM) 830 - Turnip").
 const char *vk_gpu_desc(void) {
     static char s[160];
     if (s[0] || !g_vk.phys) return s;
-    VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
-    vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+    VkPhysicalDeviceDriverProperties d;
+    vk_driver_properties(&d);
     const char *drv = strstr(d.driverName, "turnip") ? "Turnip" : strstr(d.driverName, "Qualcomm") ? "Qualcomm" : d.driverName;
-    snprintf(s, sizeof s, "%s - %s", p.properties.deviceName, drv);
+    snprintf(s, sizeof s, "%s - %s", g_vk.props.deviceName, drv);
     return s;
 }
 
@@ -1740,12 +1988,18 @@ const char *vk_gpu_desc(void) {
 bool vk_driver_is_qualcomm(void) {
     static int q = -1;
     if (q < 0 && g_vk.phys) {
-        VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-        VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
-        vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+        VkPhysicalDeviceDriverProperties d;
+        vk_driver_properties(&d);
         q = d.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
     }
     return q > 0;
+}
+// Adreno 5xx (the Snapdragon 835's Adreno 540 and its siblings) on Qualcomm's own driver: what was measured and
+// fixed for that GPU and its 2019 driver applies there only (other GPUs keep their path)
+bool vk_is_adreno5xx(void) {
+    static int on = -1;
+    if (on < 0 && g_vk.phys) on = g_vk.props.vendorID == 0x5143 && (g_vk.props.deviceID >> 24) == 0x05 && vk_driver_is_qualcomm();
+    return on > 0;
 }
 #endif
 

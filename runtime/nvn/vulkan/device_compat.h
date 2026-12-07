@@ -44,9 +44,15 @@ static inline const char *vk_missing_backend_feature(const VkPhysicalDeviceVulka
                                                      const VkPhysicalDeviceVulkan12Features *v12,
                                                      const VkPhysicalDeviceVulkan13Features *v13) {
     (void)v11;  // (16-bit storage is optional: no shader declares it, and the Adreno 610 under Turnip lacks it)
+#ifdef __ANDROID__
+    // (Android: timelineSemaphore optional - fences per submission without it, device.c tl_*, Vulkan 1.0 drivers,
+    // Adreno 5xx; samplerMirrorClampToEdge: mirrored repeat, textures.c; scalarBlockLayout: no shader declares it)
+    (void)v12;
+#else
     if (!v12->timelineSemaphore) return "timelineSemaphore";
     if (!v12->samplerMirrorClampToEdge) return "samplerMirrorClampToEdge";
     if (!v12->scalarBlockLayout) return "scalarBlockLayout";
+#endif
     // (dynamicRendering optional too: without it, classic render passes - rpcompat.c)
     // (synchronization2, demote and terminate optional too: device.c CG_SYNC2 / CG_DEMOTE / CG_TERM)
     if (!v13->maintenance4) return "maintenance4";

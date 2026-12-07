@@ -600,6 +600,16 @@ static void upload_begin_barrier(VkCommandBuffer cb) {
 #endif
     vk_full_barrier(cb);
 }
+// Adreno 5xx on Qualcomm's own driver (device.c vk_is_adreno5xx): the optimizations below were measured there only -
+// every other GPU keeps its path unless asked (their LARECOMP_VK_* switches)
+static bool old_adreno(void) {
+#ifdef __ANDROID__
+    extern bool vk_is_adreno5xx(void);
+    return vk_is_adreno5xx();
+#else
+    return false;
+#endif
+}
 VkCommandBuffer vk_cmd(void) {
     Sub *s = sub();
     if (!s->main_begun) {
@@ -1340,6 +1350,100 @@ static inline bool ss_need(uint32_t bit, bool same) {
 static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
+
+#ifdef __ANDROID__
+// A scaled depth copy (copy_texture) where the depth format has no blits (Adreno 540: D24S8): a fullscreen pass
+// writing gl_FragDepth from the nearest source texel, as a nearest blit would. Without it the copy was skipped: the
+// fishing game's depth of field read a half-size depth never written and blurred the whole picture (2026-12-05).
+// The stencil is kept. false: not done.
+static bool ds_scaled_copy(TexBackend *s, TexBackend *d, uint32_t slv, uint32_t sly, uint32_t dlv, uint32_t dly, int sx0, int sy0,
+                           int sw, int sh, int dx0, int dy0, int dw, int dh) {
+    static VkDescriptorSetLayout sl;
+    static VkPipelineLayout pl;
+    static struct { VkFormat f; VkPipeline p; } cache[4];
+    static int n;
+    if (!sl) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        if (vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &sl) != VK_SUCCESS) return false;
+        VkPushConstantRange r = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24};
+        VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sl,
+                                         .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
+        if (vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &pl) != VK_SUCCESS) return false;
+    }
+    bool stencil = (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    VkPipeline p = VK_NULL_HANDLE;
+    for (int i = 0; i < n; i++) if (cache[i].f == d->format) p = cache[i].p;
+    if (!p) {
+        static const char vs[] = "#version 450\nvoid main() { vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2); "
+                                 "gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+        static const char fs[] = "#version 450\nlayout(set = 0, binding = 0) uniform sampler2D t;\n"
+                                 "layout(push_constant) uniform P { vec2 doff, scale, soff; } pc;\n"
+                                 "void main() { ivec2 q = ivec2(floor((gl_FragCoord.xy - pc.doff) * pc.scale + pc.soff)); "
+                                 "q = clamp(q, ivec2(0), textureSize(t, 0) - 1); gl_FragDepth = texelFetch(t, q, 0).r; }\n";
+        size_t nv = 0, nf = 0;
+        uint32_t *sv = vk_glsl_to_spirv(vs, STAGE_VERTEX, "dscopy.vs", &nv), *sf = vk_glsl_to_spirv(fs, STAGE_FRAGMENT, "dscopy.fs", &nf);
+        if (!sv || !sf) { free(sv); free(sf); return false; }
+        VkShaderModule mv = vk_module(sv, nv), mf = vk_module(sf, nf);
+        free(sv); free(sf);
+        if (!mv || !mf) return false;
+        VkPipelineShaderStageCreateInfo st2[2] = {
+            {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mv, .pName = "main"},
+            {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = mf, .pName = "main"}};
+        VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+        VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+        VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1};
+        VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+        VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                    .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_ALWAYS};
+        VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
+        VkFormat none = VK_FORMAT_UNDEFINED, sf2 = stencil ? d->format : VK_FORMAT_UNDEFINED;
+        VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .pColorAttachmentFormats = &none,
+                                            .depthAttachmentFormat = d->format, .stencilAttachmentFormat = sf2};
+        VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st2,
+                                           .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps, .pRasterizationState = &rs,
+                                           .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+                                           .layout = pl, .renderPass = vk_rp_compat(0, &none, d->format, sf2, VK_SAMPLE_COUNT_1_BIT)};
+        if (vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+        if (!p) { LOG("[vk] scaled depth copy: no pipeline\n"); return false; }
+        if (n < 4) { cache[n].f = d->format; cache[n].p = p; n++; }
+        LOG("[vk] scaled depth copies drawn (format %d: no blits)\n", d->format);
+    }
+    static const VkComponentMapping id = {0};
+    VkImageView src = vk_image_view(s, VK_IMAGE_VIEW_TYPE_2D, s->format, slv, 1, sly, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkImageView dst = vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, d->format, dlv, 1, dly, 1, id, d->aspect);
+    if (!src || !dst) return false;
+    VkCommandBuffer cb = vk_cmd();
+    VkDescriptorSet set = vk_alloc_set(sl);
+    VkDescriptorImageInfo ii = {vk_default_sampler(false), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w2 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w2, 0, NULL);
+    VkRenderingAttachmentInfo da = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{dx0, dy0}, {(uint32_t)dw, (uint32_t)dh}}, .layerCount = 1,
+                          .pDepthAttachment = &da, .pStencilAttachment = stencil ? &da : NULL};
+    vk_full_barrier(cb);
+    vk_begin_rendering(cb, &ri, NULL, d->format, VK_SAMPLE_COUNT_1_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, NULL);
+    float pc[6] = {(float)dx0, (float)dy0, (float)sw / (float)dw, (float)sh / (float)dh, (float)sx0, (float)sy0};
+    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+    VkViewport vp = {(float)dx0, (float)dy0, (float)dw, (float)dh, 0, 1};
+    VkRect2D sc = {{dx0, dy0}, {(uint32_t)dw, (uint32_t)dh}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vk_end_rendering(cb);
+    vk_full_barrier(cb);
+    ss_forget();
+    return true;
+}
+#endif
+
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
     if (prof && line < 4096) prof_end_line[line]++;
@@ -1986,7 +2090,7 @@ static bool qcom_no_switch(void) {
 // key: one translated for another mode than the game's is never used.
 typedef struct {
     uint8_t no_int64, map_all, bda, miss_log, brx_window, static_stacks, structured, no_switch, no_local_struct,
-        native_half, fast_minmax, pad;
+        native_half, fast_minmax, no_subgroup;  // (no_subgroup: was padding, 0 - the other devices' keys unchanged)
     uint32_t miss_stages;
 } XCfg;
 static XCfg xcfg(bool copy, bool bda) {
@@ -2005,6 +2109,9 @@ static XCfg xcfg(bool copy, bool bda) {
     c.no_local_struct = qcom_no_switch() && !getenv("LARECOMP_QCOM_LOCAL");
     c.native_half = !getenv("LARECOMP_BITWISE_HALF");
     c.fast_minmax = !getenv("LARECOMP_SAFE_MATH");
+    // Vulkan 1.0 (Adreno 5xx): SPIR-V 1.0 has no subgroup operations (maxwell_no_subgroup). LARECOMP_VK_NO_SUBGROUP=1
+    // (test): that path on any driver.
+    c.no_subgroup = g_vk.api < VK_API_VERSION_1_1 || g_vk.no_subgroup || getenv("LARECOMP_VK_NO_SUBGROUP") != NULL;
     return c;
 }
 static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
@@ -2020,6 +2127,7 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
     maxwell_no_local_struct = c->no_local_struct;
     maxwell_native_half = c->native_half;
     maxwell_fast_minmax = c->fast_minmax;
+    maxwell_no_subgroup = c->no_subgroup;
 }
 static uint64_t xcfg_hash(XCfg c) { return hmix(0xcbf29ce484222325ull, &c, sizeof c); }
 #endif
@@ -3064,6 +3172,13 @@ static void resolve_feedback(Prog *pr) {
 // ================================================================== resource binding
 static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
     uint64_t max = g_vk.props.limits.maxUniformBufferRange;
+#ifdef __ANDROID__
+    // Adreno 5xx's own driver: a uniform buffer bound with exactly 64 KB (its limit) reads as zeros - a 16-bit size
+    // wrapping to 0, it seems (65520 bytes read fine). The game's dynamically indexed constant buffers are bound with
+    // 64 KB: the compiler constants' jump tables, the lit pass's light data.
+    extern bool vk_is_adreno5xx(void);
+    if (vk_is_adreno5xx() && max > 65520) max = 65520;
+#endif
     return (VkDescriptorBufferInfo){s.buf, s.off, size > max ? max : size};
 }
 
@@ -3097,6 +3212,13 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
+#ifdef __ANDROID__
+        // Adreno 5xx's own driver read zeros from this block bound with the 64 KB its dynamic indexing is declared
+        // with: the BRX jump tables came out as 0 and the state machine went back to its start until the guard (an SSAO
+        // pass: 400 ms a frame, then GPU hangs). There the range is the constants' own size.
+        extern bool vk_is_adreno5xx(void);
+        if (vk_is_adreno5xx() && ss->const_size) size = (ss->const_size + 255) & ~(uint64_t)255;
+#endif
         return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
     }
     int idx = k - 3;  // cbuf_base
@@ -4769,11 +4891,10 @@ static void prep_mode(bool *copy, bool *bda) {
 void renderer_prepare_tag(char *out, size_t n) {
     bool copy, bda;
     prep_mode(&copy, &bda);
-    VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
-    vkGetPhysicalDeviceProperties2(g_vk.phys, &p);
+    VkPhysicalDeviceDriverProperties d;
+    vk_driver_properties(&d);  // (device.c: a Vulkan 1.0 driver may lack the structure)
     snprintf(out, n, "translator %s | %s | %s %s %#x | memory %s | xcfg %016llx", SHADER_TRANSLATOR_ID,
-             p.properties.deviceName, d.driverName, d.driverInfo, p.properties.driverVersion,
+             g_vk.props.deviceName, d.driverName, d.driverInfo, g_vk.props.driverVersion,
              copy ? "copy" : bda ? "placed, pointer" : "placed", (unsigned long long)xcfg_hash(xcfg(copy, bda)));
 }
 
@@ -5637,7 +5758,13 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     }
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t hb = ((uint32_t)rg[4] + fi->bh - 1) / fi->bh, wb = ((uint32_t)rg[3] + fi->bw - 1) / fi->bw;
+#ifdef __ANDROID__
+    // (R11G11B10F held as RGBA16F, as copy_texture_to_buffer: each packed texel widened to four halves, alpha 1)
+    bool r11 = b->format == VK_FORMAT_R16G16B16A16_SFLOAT && t->format == 0x3F && fi->bpb == 4 && fi->bw == 1 && fi->bh == 1;
+    uint32_t out_bpb = r11 ? 8 : fi->bpb == 3 ? 4 : fi->bpb;
+#else
     uint32_t out_bpb = fi->bpb == 3 ? 4 : fi->bpb;
+#endif
     uint32_t nz = (uint32_t)rg[5];
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
@@ -5647,6 +5774,16 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
         for (uint32_t y = 0; y < hb; y++) {
             const uint8_t *sr = (const uint8_t *)(uintptr_t)(src + (uint64_t)z * img + (uint64_t)y * row);
             uint8_t *dr = (uint8_t *)s.ptr + ((uint64_t)z * hb + y) * out_row;
+#ifdef __ANDROID__
+            if (r11) {
+                for (uint32_t x = 0; x < wb; x++) {
+                    uint32_t v;
+                    memcpy(&v, sr + x * 4, 4);
+                    uint16_t hv[4] = {(uint16_t)((v & 0x7FF) << 4), (uint16_t)(((v >> 11) & 0x7FF) << 4), (uint16_t)(((v >> 22) & 0x3FF) << 5), 0x3C00};
+                    memcpy(dr + x * 8, hv, 8);
+                }
+            } else
+#endif
             if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
             else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * 4, sr + x * 3, 3); dr[x * 4 + 3] = 255; }
         }
@@ -5693,6 +5830,46 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     bool array = b->layers > 1 && b->depth == 1;
     uint32_t nz = (uint32_t)rg[5];
     uint64_t total = img * nz;
+#ifdef __ANDROID__
+    // R11G11B10F texture held as RGBA16F (textures.c r11g11b10_target: Adreno 5xx, no B10G11R11 colour attachment): its
+    // 8-byte texels read back as they are, then packed into the 4 the game expects - copied straight into the game's
+    // 4-byte layout they were garbage (the save files' thumbnails half noise, 2026-11-29)
+    if (b->format == VK_FORMAT_R16G16B16A16_SFLOAT && fi->bpb == 4 && fi->bw == 1 && fi->bh == 1 && t->format == 0x3F) {
+        uint32_t w = (uint32_t)rg[3], h = (uint32_t)rg[4];
+        uint64_t tight = (uint64_t)w * h * nz * 8;
+        VkSpan o16 = vk_readback(tight);
+        VkBufferImageCopy c16 = {.bufferOffset = o16.off, .bufferRowLength = w, .bufferImageHeight = h,
+                                 .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, array ? (uint32_t)rg[2] : 0, array ? nz : 1},
+                                 .imageOffset = {rg[0], rg[1], array ? 0 : rg[2]},
+                                 .imageExtent = {w, h, array ? 1 : nz}};
+        vkCmdCopyImageToBuffer(cb, srcimg, VK_IMAGE_LAYOUT_GENERAL, o16.buf, 1, &c16);
+        wait_why = "texture -> buffer readback";
+        renderer_flush();
+        vk_readback_ready(tight);
+        const uint16_t *hp = (const uint16_t *)o16.ptr;
+        for (uint32_t z = 0; z < nz; z++)
+            for (uint32_t y = 0; y < h; y++) {
+                uint32_t *dr = (uint32_t *)(uintptr_t)(dst + z * img + y * row);
+                const uint16_t *sr = hp + ((uint64_t)z * h + y) * w * 4;
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t c3[3];
+                    for (int k = 0; k < 3; k++) {
+                        uint32_t hv = sr[x * 4 + k], sh = k == 2 ? 5 : 4;  // (11, 11, 10 bits: R, G, B)
+                        if (hv & 0x8000) c3[k] = 0;  // (negative: 0, as an unsigned float)
+                        else if ((hv & 0x7C00) == 0x7C00) c3[k] = (0x1Fu << (10 - sh)) | ((hv & 0x3FF) ? 1u : 0u);  // inf / NaN
+                        else {
+                            uint32_t r = ((hv & 0x7FFF) + (1u << (sh - 1))) >> sh;  // (round half up; a carry makes the next exponent)
+                            uint32_t mx = 0x1Fu << (10 - sh);
+                            c3[k] = r > mx ? mx : r;
+                        }
+                    }
+                    dr[x] = c3[0] | (c3[1] << 11) | (c3[2] << 22);
+                }
+            }
+        if (small_mem) vmaDestroyImage(g_vk.vma, srcimg, small_mem);
+        return;
+    }
+#endif
     VkSpan out = vk_readback(total);
     VkBufferImageCopy c = {.bufferOffset = out.off, .bufferRowLength = (uint32_t)(row / fi->bpb) * fi->bw,
                            .bufferImageHeight = (uint32_t)(img / row) * fi->bh,
@@ -5781,6 +5958,24 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     // scaled / converting copy: the game builds its depth pyramid this way (nearest), colour copies filter if asked
     bool depth = (sa | da) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     if (depth && s->format != d->format) return;
+#ifdef __ANDROID__
+    if (depth) {  // (Adreno 540: D24S8 without blits - a blit there is invalid, and the depth pyramid is left as it was)
+        static int blit_ok = -1;
+        static VkFormat blit_fmt;
+        if (blit_ok < 0 || blit_fmt != s->format) {
+            VkFormatProperties fp;
+            vkGetPhysicalDeviceFormatProperties(g_vk.phys, s->format, &fp);
+            VkFormatFeatureFlags bb = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            blit_fmt = s->format;
+            blit_ok = (fp.optimalTilingFeatures & bb) == bb;
+            if (!blit_ok) LOG("[vk] depth format %d has no blits: scaled depth copies drawn\n", s->format);
+        }
+        if (!blit_ok) {
+            ds_scaled_copy(s, d, slv, sly, dlv, dly, sx0, sy0, sw, sh, dx0, dy0, dw, dh);
+            return;
+        }
+    }
+#endif
     VkImageBlit bl = {.srcSubresource = {depth ? (sa & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : sa) : sa, slv, sly, 1},
                       .srcOffsets = {{sx0, sy0, 0}, {sx0 + sw, sy0 + sh, 1}},
                       .dstSubresource = {depth ? (da & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : da) : da, dlv, dly, 1},
