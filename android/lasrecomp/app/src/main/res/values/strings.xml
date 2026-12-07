@@ -17,4 +17,13 @@
     <string name="play_channel">Game session</string>
     <string name="play_title">LAS Recomp is open</string>
     <string name="play_text">The game waits paused where you left it.</string>
+    <string name="exit_title">The game stopped unexpectedly</string>
+    <string name="exit_crash">LAS Recomp crashed the last time it ran.</string>
+    <string name="exit_anr">Android closed LAS Recomp the last time it ran: it had stopped responding.</string>
+    <string name="exit_memory">Android closed LAS Recomp the last time it ran: the phone ran out of memory.</string>
+    <string name="exit_memory_bg">Android closed LAS Recomp in the background the last time to free memory, so the game started over. Your saves are kept.</string>
+    <string name="exit_resources">Android closed LAS Recomp the last time it ran for using too much of the phone in the background.</string>
+    <string name="exit_killed">The system closed LAS Recomp the last time it ran (its memory or battery management).</string>
+    <string name="exit_killed_bg">The system closed LAS Recomp in the background the last time (its memory or battery management), so the game started over. Your saves are kept.</string>
+    <string name="exit_note">If it keeps happening, turn on Settings > Saves &amp; files > Save a log file and send the log with your report.</string>
 </resources>

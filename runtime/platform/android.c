@@ -431,6 +431,11 @@ static bool driver_error_dialog(const char *text) {
 
 void plat_fatal_notice(void) {
     fflush(stderr);
+    {   // (told here: the next start doesn't tell this crash again - LASRecompActivity.exitNotice)
+        const char *mark = getenv("LARECOMP_EXIT_MARK");
+        FILE *f = mark && *mark ? fopen(mark, "w") : NULL;
+        if (f) fclose(f);
+    }
     char message[1400];
     snprintf(message, sizeof message, "LAS Recomp for Android stopped because of an error.\n\n%s\n\n"
              "Please include a screenshot of this message and your app/driver version in your bug report.\n"

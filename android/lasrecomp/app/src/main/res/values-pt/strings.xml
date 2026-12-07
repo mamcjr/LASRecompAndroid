@@ -17,4 +17,13 @@
     <string name="play_channel">Sessão de jogo</string>
     <string name="play_title">LAS Recomp aberto</string>
     <string name="play_text">O jogo espera pausado onde você parou.</string>
+    <string name="exit_title">O jogo parou de forma inesperada</string>
+    <string name="exit_crash">O LAS Recomp travou e fechou da última vez que rodou.</string>
+    <string name="exit_anr">O Android fechou o LAS Recomp da última vez que ele rodou: ele tinha parado de responder.</string>
+    <string name="exit_memory">O Android fechou o LAS Recomp da última vez que ele rodou: o celular ficou sem memória.</string>
+    <string name="exit_memory_bg">O Android fechou o LAS Recomp em segundo plano da última vez para liberar memória, então o jogo começou de novo. Seus saves estão guardados.</string>
+    <string name="exit_resources">O Android fechou o LAS Recomp da última vez que ele rodou por usar demais o celular em segundo plano.</string>
+    <string name="exit_killed">O sistema fechou o LAS Recomp da última vez que ele rodou (o gerenciamento de memória ou de bateria dele).</string>
+    <string name="exit_killed_bg">O sistema fechou o LAS Recomp em segundo plano da última vez (o gerenciamento de memória ou de bateria dele), então o jogo começou de novo. Seus saves estão guardados.</string>
+    <string name="exit_note">Se continuar acontecendo, ative Configurações &gt; Saves e arquivos &gt; Salvar arquivo de log e envie o log junto com o seu relato.</string>
 </resources>

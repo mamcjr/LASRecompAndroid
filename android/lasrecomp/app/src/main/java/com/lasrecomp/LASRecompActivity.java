@@ -148,6 +148,7 @@ public class LASRecompActivity extends SDLActivity {
             setenv("LARECOMP_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir);
             setenv("LARECOMP_APP", appLine());
             setenv("LARECOMP_LAST_EXIT", lastExit());
+            setenv("LARECOMP_EXIT_MARK", new File(getFilesDir(), "fatal-told").getAbsolutePath());  // (exitNotice)
             setenv("LARECOMP_BOOT_STATE", bootState());
             File gen = new File(getFilesDir(), "gen");
             unpackGen(gen);
@@ -186,6 +187,7 @@ public class LASRecompActivity extends SDLActivity {
         // SDL's own immersive full screen (no status / navigation bar, the camera cutout used): SDL's onCreate asks
         // for the windowed style, and keeps the bars hidden once its full screen mode is on
         setWindowStyle(true);
+        if (state == null) exitNotice();
     }
 
     @Override
@@ -1087,6 +1089,59 @@ public class LASRecompActivity extends SDLActivity {
                     e.getPss() / 1024, e.getRss() / 1024, e.getDescription());
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    // The run before stopped unexpectedly (from my other ports): a crash, or Android closing the app for lack of memory,
+    // for not responding or for its use of the phone - told once, at the next start, with the cause: the game had just
+    // vanished. Not an end the player chose (Quit, a force stop, swiped away: their reasons aren't these), nor an error
+    // the run showed itself before it stopped (runtime/platform/android.c plat_fatal_notice leaves the fatal-told mark).
+    private void exitNotice() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            List<android.app.ApplicationExitInfo> l = am.getHistoricalProcessExitReasons(getPackageName(), 0, 1);
+            File mark = new File(getFilesDir(), "fatal-told");
+            boolean told = mark.delete();
+            if (l.isEmpty()) return;
+            android.app.ApplicationExitInfo e = l.get(0);
+            android.content.SharedPreferences p = getSharedPreferences("crash_diagnostics", MODE_PRIVATE);
+            if (e.getTimestamp() <= p.getLong("exit_told", 0)) return;
+            p.edit().putLong("exit_told", e.getTimestamp()).apply();
+            boolean bg = e.getImportance() > android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE;
+            int msg;
+            switch (e.getReason()) {
+                case android.app.ApplicationExitInfo.REASON_CRASH:
+                case android.app.ApplicationExitInfo.REASON_CRASH_NATIVE:
+                case android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
+                    if (told) return;
+                    msg = R.string.exit_crash;
+                    break;
+                case android.app.ApplicationExitInfo.REASON_ANR:
+                    msg = R.string.exit_anr;
+                    break;
+                case android.app.ApplicationExitInfo.REASON_LOW_MEMORY:
+                    msg = bg ? R.string.exit_memory_bg : R.string.exit_memory;
+                    break;
+                case android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
+                    msg = R.string.exit_resources;
+                    break;
+                case android.app.ApplicationExitInfo.REASON_SIGNALED:  // (SIGKILL: the system or a power manager)
+                    if (e.getStatus() == 9) msg = bg ? R.string.exit_killed_bg : R.string.exit_killed;
+                    else if (told) return;
+                    else msg = R.string.exit_crash;
+                    break;
+                default:
+                    return;
+            }
+            Log.i(TAG, "exit notice: reason " + e.getReason() + ", status " + e.getStatus() + (bg ? ", in the background" : ""));
+            String text = getString(msg) + "\n\n" + getString(R.string.exit_note);
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                new AlertDialog.Builder(this).setTitle(R.string.exit_title).setMessage(text)
+                    .setPositiveButton(android.R.string.ok, null).show();
+            }, 1500);
+        } catch (Exception e) {
+            Log.w(TAG, "exit notice: " + e);
         }
     }
 
