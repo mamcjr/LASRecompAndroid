@@ -27,7 +27,9 @@
 #include <stdint.h>
 
 // (SR_NO_DS_WRITE: this fork's, recorded by the player's own list - copy mode's fragment key ShaderKey.no_ds_write,
-// the draw writes no depth / stencil; the shipped list can't say, so a record without a depth target implies it there)
+// the draw writes no depth / stencil; the shipped list can't say, so a record without a depth target implies it there.
+// Upstream's flag 8 is SR_DEPTH_CLAMP (its #905 shadow fix, not here): records brought over from its list have that
+// bit cleared, so its clamped copies of the shadow pipelines become the plain ones this fork builds.)
 enum { SR_FLIP_Y = 1, SR_DEPTH_MINUS_ONE = 2, SR_FLIP_X = 4, SR_NO_DS_WRITE = 8 };
 
 typedef struct {
