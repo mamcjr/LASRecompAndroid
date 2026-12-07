@@ -508,6 +508,7 @@ static void android_call(const char *method) {  // a static method of the activi
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_lrz_auto(const char *name);
+extern "C" bool vk_adreno_7xx(const char *name);
 extern "C" bool vk_lrz_at_start(void);
 extern "C" const char *vk_driver_env_at_start(void);  // (Driver variables as the app started: vulkan/device.c)
 extern "C" const char *vk_gpu_name(void);
@@ -1566,6 +1567,13 @@ static void prelaunch_tab(float sc) {
             }
             ImGui::PopID();
         }
+        ImGui::Spacing();
+        ImGui::Text("%s", tr("Wait for the screen (FIFO)"));  // (vulkan/device.c present_mode)
+        changed |= tri("fifo", &g_settings.present_fifo, vk_adreno_7xx(vk_gpu_name()));
+        ImGui::TextDisabled("%s", tr("On: each finished frame waits for the screen to show it. Off: a newer frame replaces "
+                                     "one still waiting, a little smoother. Turn it on if the picture freezes for seconds "
+                                     "while the sound and the game go on. Automatic: on for Adreno 7xx GPUs, off for the "
+                                     "others. Applies when the game starts."));
         ImGui::Spacing();
         ImGui::Text("%s", tr("Driver variables"));
         ImGui::SetNextItemWidth(-1);

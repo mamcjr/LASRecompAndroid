@@ -1255,6 +1255,13 @@ static VkPresentModeKHR present_mode(void) {
     // refresh later (mailbox would replace it before it is ever shown)
     extern bool fg_enabled(void);
     if (!e && fg_enabled()) e = "fifo";
+    // The start screen's "Wait for the screen (FIFO)" (g_settings.present_fifo, from my other ports); its Automatic is
+    // FIFO on Adreno 7xx, where with MAILBOX the picture froze for seconds at a time while the game ran on and its
+    // audio played (an Adreno 730: FIFO ended it)
+    if (!e) {
+        extern bool vk_adreno_7xx(const char *name);
+        if (g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0) e = "fifo";
+    }
 #endif
     VkPresentModeKHR want = !e || !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
@@ -2014,6 +2021,10 @@ static int adreno_number(const char *name) {
 bool vk_adreno_8xx(const char *name) {
     int n = adreno_number(name);
     return n >= 800 && n < 900;
+}
+bool vk_adreno_7xx(const char *name) {  // (the present mode's Automatic: present_mode)
+    int n = adreno_number(name);
+    return n >= 700 && n < 800;
 }
 // LRZ's Automatic: on for the Adreno 7xx too - that 750's text and colors were the 128 MB storage range (fixed in
 // 0.5.0), and with LRZ on it draws right at 55-60 fps (issue #3)

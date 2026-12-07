@@ -69,6 +69,9 @@ typedef struct {
     // the Adreno 8xx GPUs these paths were made on, off elsewhere (vulkan/device.c vk_adreno_8xx); 1 on, 0 off.
     int gpu_heap;         // Turnip: the game's memory mapped as GPU memory (vulkan/exec.c vk_heap_place); off: CPU copies
     int turnip_lrz;       // Turnip's low-resolution Z; off: TU_DEBUG=nolrz before the driver loads (vulkan/device.c)
+    int present_fifo;     // the swapchain's present mode: 1 FIFO (each image waits for the screen), 0 MAILBOX; -1
+                          // Automatic: FIFO on Adreno 7xx (with MAILBOX the picture froze for seconds while the game
+                          // ran on), MAILBOX elsewhere (vulkan/device.c present_mode; LARECOMP_VK_PRESENT over it)
     bool log_file;        // the log in a file as well (platform/android.c), to send with a report
     char gpu_model[64];   // the GPU of the last start ("Adreno (TM) 830v1"): turnip_lrz's Automatic, before the driver
     char driver_env[256]; // the driver's own switches, NAME=value separated by spaces, ';' or a ',' before another NAME=

@@ -45,6 +45,7 @@ Settings g_settings = {
     .thermal_cap = true,  // (hle/framepace.c: 60 fps drops to 30 while the phone is too hot)
     .gpu_heap = -1,
     .turnip_lrz = -1,
+    .present_fifo = -1,
 #else
     .show_fps = false,
 #endif
@@ -212,6 +213,7 @@ void settings_load(void) {
         else if (!strcmp(key, "mods_off")) snprintf(g_settings.mods_off, sizeof g_settings.mods_off, "%s", val);
         else if (!strcmp(key, "gpu_heap")) g_settings.gpu_heap = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "turnip_lrz")) g_settings.turnip_lrz = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
+        else if (!strcmp(key, "present_fifo")) g_settings.present_fifo = !strcmp(val, "auto") ? -1 : atoi(val) != 0;
         else if (!strcmp(key, "log_file")) g_settings.log_file = atoi(val) != 0;
         else if (!strcmp(key, "gpu_model")) snprintf(g_settings.gpu_model, sizeof g_settings.gpu_model, "%s", val);
         else if (!strcmp(key, "driver_env")) snprintf(g_settings.driver_env, sizeof g_settings.driver_env, "%s", val);
@@ -325,6 +327,7 @@ void settings_save(void) {
     static const char *const tri[] = {"auto", "0", "1"};  // (-1 / 0 / 1)
     fprintf(f, "gpu_heap = %s\nturnip_lrz = %s\nlog_file = %d\ngpu_model = %s\n", tri[g_settings.gpu_heap < 0 ? 0 : g_settings.gpu_heap ? 2 : 1],
             tri[g_settings.turnip_lrz < 0 ? 0 : g_settings.turnip_lrz ? 2 : 1], g_settings.log_file, g_settings.gpu_model);
+    fprintf(f, "present_fifo = %s\n", tri[g_settings.present_fifo < 0 ? 0 : g_settings.present_fifo ? 2 : 1]);
     fprintf(f, "driver_env = %s\n", g_settings.driver_env);
     fprintf(f, "touch_stick_fixed = %d\ntouch_context = %d\ntouch_icons = %d\nblack_bars = %d\n", g_settings.touch_stick_fixed,
             g_settings.touch_context, g_settings.touch_icons, g_settings.black_bars);
