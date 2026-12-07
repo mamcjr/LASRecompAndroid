@@ -60,8 +60,10 @@ static long read_long(const char *path) {
 }
 
 // The CPU clusters' clock caps (cpufreq policies, found once, in order): each one's top clock now (scaling_max_freq,
-// lowered by the phone when it holds back for heat or power) against its highest (cpuinfo_max_freq). A change is
-// logged, so a slow stretch in a log can be matched with the phone holding the CPU back.
+// lowered by the phone when it holds back for heat or power) against its highest (cpuinfo_max_freq). Held back or
+// back to full is logged (a change of the caps meanwhile at most every 30 s: some phones move them every second), so
+// a slow stretch in a log can be matched with the phone holding the CPU back. A cluster whose cap Android doesn't let
+// the app read shows "?".
 #define NCL 8
 static struct { char dir[64]; long max_khz, cap_khz; } cl[NCL];
 static int ncl = -1;
@@ -87,13 +89,17 @@ static bool read_caps(void) {  // true: some cluster below its highest
         cl[i].cap_khz = c;
         if (c > 0 && c < cl[i].max_khz) low = true;
     }
-    static bool logged;
-    if (changed && (logged || low)) {  // (from the first cap on: not the start at full clocks)
+    static bool logged, was_low;
+    static uint64_t last_log;
+    uint64_t now = plat_now_ns();
+    if (changed && (logged || low) && (low != was_low || now - last_log > 30000000000ull)) {  // (from the first cap on)
         char s[160] = "";
         for (int i = 0, n = 0; i < ncl && n < (int)sizeof s - 24; i++)
             n += snprintf(s + n, sizeof s - n, "%s%ld/%ld", i ? "  " : "", cl[i].cap_khz / 1000, cl[i].max_khz / 1000);
         fprintf(stderr, "[overlay] CPU caps (MHz now/highest): %s%s\n", s, low ? "" : " - back to full");
         logged = true;
+        was_low = low;
+        last_log = now;
     }
     return low;
 }
@@ -343,7 +349,8 @@ void perf_overlay_draw(ImVec2 display, float scale) {
         if (ncl > 0) {  // each cluster's cap against its highest; orange: held back
             char caps[128] = "";
             for (int i = 0, n = 0; i < ncl && n < (int)sizeof caps - 16; i++)
-                n += snprintf(caps + n, sizeof caps - n, "%s%.1f", i ? " / " : "", cl[i].cap_khz > 0 ? cl[i].cap_khz / 1e6 : 0.0);
+                n += cl[i].cap_khz > 0 ? snprintf(caps + n, sizeof caps - n, "%s%.1f", i ? " / " : "", cl[i].cap_khz / 1e6)
+                                       : snprintf(caps + n, sizeof caps - n, "%s?", i ? " / " : "");
             ImGui::TextDisabled("   ");
             ImGui::SameLine(0, 0);
             if (capped) {
