@@ -1506,7 +1506,7 @@ static void vk_end_pass_at(int line) {
         return;
     }
     static int merge_clears = -1;
-    if (merge_clears < 0) { const char *e = getenv("LARECOMP_VK_MERGE_CLEARS"); merge_clears = e ? atoi(e) != 0 : 1; }
+    if (merge_clears < 0) { const char *e = getenv("LARECOMP_VK_MERGE_CLEARS"); merge_clears = e ? atoi(e) != 0 : old_adreno(); }
     if (pend.on && merge_clears) {  // (cleared, nothing drawn: owed to the next pass, if it has the same targets)
         owed_hold++;
         owed_flush();
@@ -1560,7 +1560,8 @@ static void begin_pass(void) {
             const char *e = getenv("LARECOMP_VK_CHUNK_US");
             chunk = e ? atol(e) : vk_driver_is_qualcomm() ? 0 : 2000;
         }
-        if (chunk > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
+        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it)
+        if (chunk > 0 && !owed.on && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
             renderer_submit();
     }
 #endif
