@@ -104,7 +104,7 @@ static void touch_layout_draw(void) {
 extern "C" void controls_bindings_draw(float scale) {
     (void)scale;
 #ifdef __ANDROID__
-    if (!SDL_HasGamepad()) { touch_layout_draw(); return; }
+    if (!input_pad_present()) { touch_layout_draw(); return; }  // (a gamepad with no axes doesn't count: hle/input.c)
     const bool keys = false;  // (bindings: the controller's only)
 #else
     const bool keys = true;

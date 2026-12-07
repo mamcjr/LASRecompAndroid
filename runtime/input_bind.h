@@ -38,6 +38,10 @@ bool bind_is_default(int dev);
 #ifdef __ANDROID__
 bool bind_face_by_label(void);               // A / B / X / Y on the bottom / right / left / top buttons
 void bind_set_face_by_label(bool on);        // (else by position, the Switch's: A right, B bottom, X top, Y left)
+// runtime/hle/input.c: a gamepad with at least one axis (a fingerprint sensor can register as one with none), and
+// whether such a controller is connected - in place of SDL_HasGamepad where the app asks
+bool input_pad_usable(uint32_t id);
+bool input_pad_present(void);
 #endif
 bool bind_is_default_slot(int dev, int slot);
 

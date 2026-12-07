@@ -161,6 +161,46 @@ int input_pad_family(void) {
 // listed used to be taken for good: a DualSense connected beside it was never read. Now a pad SDL knows (PlayStation,
 // Xbox, Switch...) beats one with sticks and face buttons, which beats anything else; and the controller whose button
 // is pressed (or stick pushed well off centre) becomes the one read.
+// A gamepad with no axis at all isn't a controller to play with: a phone's fingerprint sensor can register one (the
+// OnePlus 7 Pro's "gf_input": navigation keys and a BTN_EAST, so Android and SDL call it a gamepad), and the touch
+// controls never showed (BOTWRecomp #477, 0ea51bb5). Left out wherever the app asks whether a controller is connected
+// (the touch controls, the Controls tab, the pad the game reads). LARECOMP_PAD_ANY=1: every gamepad counts, as before.
+// The answer is kept per id (SDL gives a reconnected device a new one).
+bool input_pad_usable(uint32_t id) {
+    static int any = -1;
+    if (any < 0) any = getenv("LARECOMP_PAD_ANY") && atoi(getenv("LARECOMP_PAD_ANY"));
+    if (any) return true;
+    static SDL_Mutex *lock;
+    static SDL_AtomicInt made;
+    if (SDL_AtomicIncRef(&made) == 0) lock = SDL_CreateMutex();
+    else while (!__atomic_load_n(&lock, __ATOMIC_ACQUIRE)) SDL_Delay(0);
+    static struct { uint32_t id; bool usable; } seen[16];
+    static unsigned nseen;
+    SDL_LockMutex(lock);
+    for (unsigned i = 0; i < nseen && i < 16; i++)
+        if (seen[i].id == id) { bool u = seen[i].usable; SDL_UnlockMutex(lock); return u; }
+    SDL_UnlockMutex(lock);
+    SDL_Gamepad *g = SDL_OpenGamepad((SDL_JoystickID)id);  // (counted: closing it leaves another opener's open)
+    int axes = g ? SDL_GetNumJoystickAxes(SDL_GetGamepadJoystick(g)) : -1;
+    bool usable = axes != 0;  // (one that can't be opened: as before)
+    if (!usable) LOG("[input] gamepad %u: %s has no axes - not a controller, left out (LARECOMP_PAD_ANY=1: counted)\n",
+                     (unsigned)id, SDL_GetGamepadName(g) ? SDL_GetGamepadName(g) : "(unnamed)");
+    if (g) SDL_CloseGamepad(g);
+    SDL_LockMutex(lock);
+    seen[nseen % 16].id = id, seen[nseen % 16].usable = usable;
+    nseen++;
+    SDL_UnlockMutex(lock);
+    return usable;
+}
+bool input_pad_present(void) {
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    bool any = false;
+    for (int i = 0; ids && i < n && !any; i++) any = input_pad_usable(ids[i]);
+    SDL_free(ids);
+    return any;
+}
+
 static int pad_rank(SDL_JoystickID id) {
     SDL_GamepadType t = SDL_GetGamepadTypeForID(id);
     if (t != SDL_GAMEPAD_TYPE_UNKNOWN && t != SDL_GAMEPAD_TYPE_STANDARD) return 3;
@@ -182,6 +222,7 @@ static void pick_pad(const char *why) {  // the best connected one, unless the o
     int n = 0, best = -1, cur = pad ? pad_rank(SDL_GetGamepadID(pad)) : 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n), pick = 0;
     for (int i = 0; i < n; i++) {
+        if (!input_pad_usable(ids[i])) continue;
         int r = pad_rank(ids[i]);
         LOG("[input] connected: %s (rank %d)\n", SDL_GetGamepadNameForID(ids[i]), r);
         if (r > best) best = r, pick = ids[i];
@@ -228,7 +269,8 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
 #ifdef __ANDROID__
-        if (!host_test && e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e->gbutton.which != TEST_DEVICE)
+        if (!host_test && e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e->gbutton.which != TEST_DEVICE &&
+            input_pad_usable(e->gbutton.which))  // (a fingerprint sensor's "button" doesn't take the game's pad)
             use_pad(e->gbutton.which, "pressed");  // (the controller in use is the one read)
         if (!host_test && e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
             if (abs(e->gaxis.value) > 20000 && (!pad || SDL_GetGamepadID(pad) != e->gaxis.which) &&

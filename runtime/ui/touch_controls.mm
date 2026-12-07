@@ -22,6 +22,7 @@
 
 #include "imgui.h"
 #include "../game_addresses.h"
+#include "../input_bind.h"
 
 extern "C" {
 #include "settings.h"
@@ -245,7 +246,7 @@ extern "C" bool touch_controls_visible(void) {
     uint64_t now = SDL_GetTicks();
     if (now - checked_ms > 250) {
         checked_ms = now;
-        bool pad = SDL_HasGamepad();
+        bool pad = input_pad_present();  // (a gamepad with no axes - a fingerprint sensor - doesn't count)
         if (pad && !hide_auto) release_all();
         hide_auto = pad;
     }
@@ -255,8 +256,11 @@ extern "C" bool touch_controls_visible(void) {
 // SDL events (the UI thread): true when the event was for the on-screen controls.
 extern "C" bool touch_controls_event(const SDL_Event *e) {
     switch (e->type) {
-    case SDL_EVENT_GAMEPAD_ADDED: hide_auto = true; release_all(); return false;
-    case SDL_EVENT_GAMEPAD_REMOVED: hide_auto = SDL_HasGamepad(); return false;
+    case SDL_EVENT_GAMEPAD_ADDED:
+        hide_auto = input_pad_present();
+        if (hide_auto) release_all();
+        return false;
+    case SDL_EVENT_GAMEPAD_REMOVED: hide_auto = input_pad_present(); return false;
     case SDL_EVENT_KEY_DOWN:
         if (e->key.scancode == SDL_SCANCODE_AC_BACK && !e->key.repeat) {
             if (editing) { edit_end(C_CANCEL); return true; }
