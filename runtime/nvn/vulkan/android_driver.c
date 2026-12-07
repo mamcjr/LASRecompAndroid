@@ -39,6 +39,11 @@ static bool driver_has_gpu(PFN_vkGetInstanceProcAddr gipa) {
     return ok;
 }
 
+// The custom driver's package (the folder the activity unpacked it to, files/drivers/<package>/: the file the user
+// picked, without .zip) when it is the one in use, else "" (the system driver): the performance overlay names it
+static char g_pkg[96];
+const char *vk_driver_package(void) { return g_pkg; }
+
 void vk_android_load(void) {
     void *lib = NULL;
     const char *drv = getenv("LARECOMP_VK_DRIVER"), *hooks = getenv("LARECOMP_NATIVE_LIB_DIR");
@@ -53,6 +58,11 @@ void vk_android_load(void) {
         if (lib && (!g || !driver_has_gpu(g))) {
             LOG("[vk] driver %s: no Vulkan GPU it supports here - using the system driver\n", drv);
             lib = NULL;  // (left loaded: a driver doesn't always unload cleanly)
+        }
+        if (lib && slash) {  // (the folder's name: the path's piece before the library's)
+            const char *b = slash;
+            while (b > drv && b[-1] != '/') b--;
+            snprintf(g_pkg, sizeof g_pkg, "%.*s", (int)(slash - b), b);
         }
     }
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);

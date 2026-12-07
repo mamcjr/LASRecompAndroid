@@ -44,6 +44,16 @@ typedef struct {
     bool files_in_place;  // a setup reads the picked romfs/ or romfs.bin where it is, no copy (services/fs.c); off by default
     int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line)
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
+    int overlay_scale;    // its size, 40-150 % (100: the size it always had), and its opacity, 20-100 %
+    int overlay_opacity;
+    int overlay_items;    // what the full style shows: OVERLAY_* bits (an item switched off isn't drawn)
+#define OVERLAY_FPS 1      // frame rate and frame time, their graph and 48 s charts
+#define OVERLAY_GPU 2      // the GPU (driver, its time a frame, load and clock, the wait on it)
+#define OVERLAY_CPU 4      // the CPU clusters' clocks and caps, the app's CPU share, ADPF
+#define OVERLAY_MEMORY 8   // the app's RAM (and its chart), the phone's used / total
+#define OVERLAY_BATTERY 16 // temperatures, battery level and power
+#define OVERLAY_THERMAL 32 // Android's thermal state
+#define OVERLAY_ALL 63
     char mods_off[512];   // the game mods turned off in the menu (runtime/mods.c), their folder names separated by '|'
     // Driver compatibility (the start screen's Saves & files tab, ui/launcher.mm), for GPUs where a Turnip path draws
     // wrong: read when the game starts (gpu_heap) or when the app starts (turnip_lrz, log_file). -1 Automatic: on for

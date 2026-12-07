@@ -503,13 +503,45 @@ static void tab_display(void) {
 #endif
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
 #ifdef __ANDROID__
-    {
-        static const char *styles[] = {"Full", "Compact"};
-        if (!g_settings.show_fps) opt_disable_next();
-        opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
-                   "Full: frame rate and frame times, CPU, GPU, memory, temperatures and power. Compact: one line - "
-                   "FPS, FPS+FG (with frame generation's in-between frames: about twice FPS while it generates), the "
-                   "app's RAM and the battery temperature.");
+    if (g_settings.show_fps) {  // (ui/perf_overlay.mm: its settings folded under one row)
+        static bool overlay_open;
+        opt_indent(1);
+        if (opt_action("Overlay settings", overlay_open ? tr("Hide") : tr("Show"),
+                       "The overlay's style, size and opacity, and what the full style shows. Double-tap the overlay "
+                       "to switch full / compact; drag it to move it."))
+            overlay_open = !overlay_open;
+        if (overlay_open) {
+            static const char *styles[] = {"Full", "Compact"};
+            opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+                       "Full: the GPU and its driver, frame rate and frame times with 48 s charts, CPU clocks and caps, "
+                       "GPU time, memory, temperatures, power and thermal state. Compact: one line - FPS, FPS+FG (with "
+                       "frame generation's in-between frames: about twice FPS while it generates), frame time, the "
+                       "app's RAM and the temperatures.");
+            if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 100;
+            if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
+            opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 100, "%d%%", "How big the overlay is.");
+            opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
+                    "How see-through the overlay is: lower lets more of the game show through.");
+            static const struct { int bit; const char *label, *desc; } items[] = {
+                {OVERLAY_FPS, "Frame rate and frame time", "The frame rate and frame time, their graph and 48 s charts."},
+                {OVERLAY_GPU, "GPU", "The GPU's maker, Turnip and the driver package, the GPU's time a frame, its load "
+                                     "and clock (where the phone lets an app read them) and the time spent waiting on it."},
+                {OVERLAY_CPU, "CPU", "Each CPU cluster's clock and its cap against its highest (an orange dot: the phone "
+                                     "holds the CPU back), the app's CPU share and ADPF."},
+                {OVERLAY_MEMORY, "Memory", "The app's RAM and its 48 s chart, and the phone's used and total RAM (red: "
+                                           "little left)."},
+                {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, power and battery "
+                                                              "level."},
+                {OVERLAY_THERMAL, "Thermal state", "Android's thermal state: how much the phone is holding back for heat."},
+            };
+            if (g_settings.overlay_style == 0)
+                for (const auto &it : items) {
+                    bool on = (g_settings.overlay_items & it.bit) != 0;
+                    if (opt_toggle(it.label, &on, true, it.desc))
+                        g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
+                }
+        }
+        opt_indent(-1);
     }
     opt_toggle("Touch controls", &g_settings.touch_controls, false,
                "On-screen buttons and stick while no controller is connected. The back button opens this menu.");
@@ -1181,7 +1213,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui::NewFrame();
 
 #ifdef __ANDROID__
-    if (g_settings.show_fps) {  // (the full performance overlay: ui/perf_overlay.mm)
+    if (g_settings.show_fps && !open) {  // (the full performance overlay: ui/perf_overlay.mm; hidden under the menu)
         extern void perf_overlay_draw(ImVec2 display, float scale);
         perf_overlay_draw(io.DisplaySize, scale);
     }
