@@ -1316,18 +1316,30 @@ static void sparkle(ImDrawList *dl, ImVec2 c, float r, float k, float spin) {
 #ifdef __ANDROID__
 // The home screen's sizes (docs/ui/IMPLEMENTATION-SPEC.md), from a 520-high landscape reference: R is one of its pixels
 struct HomeCard { float R, w, h, gap, pad, title, desc; };
+static int g_home_cards = 3;  // (4 with Set up game files: this frame's)
 static HomeCard home_card(void) {
     ImVec2 ds = ImGui::GetIO().DisplaySize;
     HomeCard c;
     c.R = ds.y / 520.0f;
     c.w = fminf(420 * c.R, ds.x * 0.5f - 28 * c.R);  // (the card, from its left edge)
     c.h = 76 * c.R, c.gap = 9 * c.R, c.pad = 16 * c.R;  // (pad: the card's edge to its text)
+    if (g_home_cards > 3) c.h = 72 * c.R, c.gap = 8 * c.R;  // (four: the spec's smallest, see home_cards_top)
     c.title = 24 * c.R, c.desc = 15 * c.R;
     return c;
 }
 // The footer's height (two lines of the small font, and a margin under them): the cards stay above it
 static float home_footer_h(const HomeCard &c) {
     return 2 * (g_font_small->FontSize * ImGui::GetIO().FontGlobalScale + ImGui::GetStyle().ItemSpacing.y) + 14 * c.R;
+}
+// Where the cards start: 185 as the sketch, higher when they don't fit above the footer there (four of them: Set up
+// game files; the rule over them left out then), so all four show without scrolling, as Quit and Play must
+static float home_cards_bottom(const HomeCard &c) {  // (four: closer to the footer)
+    return ImGui::GetIO().DisplaySize.y - home_footer_h(c) - (g_home_cards > 3 ? 2 : 10) * c.R;
+}
+static float home_cards_top(const HomeCard &c) {
+    float bottom = home_cards_bottom(c);
+    float need = g_home_cards * (c.h + c.gap);  // (the column's content: a gap after the last card too)
+    return fmaxf(132 * c.R, fminf(185 * c.R, bottom - need));
 }
 static float home_card_text_y(const HomeCard &c) { return (c.h - c.title - 2 * c.R - c.desc) * 0.5f - 2 * c.R; }
 // x of the label's [b, e) from where the label starts (the version arrows' touch areas)
@@ -1560,12 +1572,18 @@ static void prelaunch_tab(float sc) {
     // the cards scroll under the page's name, as the option pages (option_rows.mm opt_begin)
     ImGui::BeginChild("##rows", ImGui::GetContentRegionAvail(), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
     ui_touch_scroll();
+    // A on this page's category (opt_focus_first): the controller's cursor on its first button, the page from its top
+    const bool take_focus = opt_take_focus_request();
+    if (take_focus) ImGui::SetScrollY(0);
     heading("Saves - Eden / Yuzu / Ryujinx");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Import the folder containing savedata0.bin, or a ZIP of that folder. "
                                  "Export a ZIP to transfer your saves back to an emulator. Imports replace all save slots and keep a backup."));
     ImGui::TextDisabled(tr("Save set: %s"), g_settings.rando_seed[0] ? g_settings.rando_seed : tr("Base game"));
     ImGui::BeginDisabled(g_save_busy.load());
+#ifdef __ANDROID__
+    if (take_focus) ImGui::SetKeyboardFocusHere();
+#endif
     if (ImGui::Button(tr("Import save folder"))) transfer_saves(0);
     ImGui::SameLine();
     if (ImGui::Button(tr("Import save ZIP"))) transfer_saves(1);
@@ -2087,7 +2105,9 @@ extern "C" void launcher_run(const char *root) {
             ImGui::SetScrollY(0);
             float x0 = 90 * s;
 #ifdef __ANDROID__
+            g_home_cards = !status.empty() || busy ? 4 : 3;  // (as the cards drawn below)
             const HomeCard hc = home_card();
+            const float ctop = home_cards_top(hc);
             x0 = 44 * hc.R;  // (the cards' text; the brand a little left of it, the cards' edge further)
 #endif
             ImGui::SetCursorPos(ImVec2(x0
@@ -2154,14 +2174,15 @@ extern "C" void launcher_run(const char *root) {
                 ImVec2 origin = ImGui::GetWindowPos();
                 dl->AddText(g_font_small, 14 * hc.R, ImVec2(origin.x + x0 - 1 * hc.R, origin.y + 38 * hc.R),
                             IM_COL32(239, 212, 149, 255), "THE LEGEND OF ZELDA");
-                dl->AddLine(ImVec2(origin.x + x0 - 2 * hc.R, origin.y + 170 * hc.R),
-                            ImVec2(origin.x + x0 + 305 * hc.R, origin.y + 170 * hc.R),
-                            IM_COL32(227, 206, 153, 140), 1.5f * hc.R);
+                if (ctop - 15 * hc.R >= 160 * hc.R)  // (not when four cards moved up to it)
+                    dl->AddLine(ImVec2(origin.x + x0 - 2 * hc.R, origin.y + ctop - 15 * hc.R),
+                                ImVec2(origin.x + x0 + 305 * hc.R, origin.y + ctop - 15 * hc.R),
+                                IM_COL32(227, 206, 153, 140), 1.5f * hc.R);
 #endif
             }
             ImGui::SetCursorPos(ImVec2(x0,
 #ifdef __ANDROID__
-                                        185 * hc.R
+                                        ctop
 #else
                                         285 * s
 #endif
@@ -2181,7 +2202,7 @@ extern "C" void launcher_run(const char *root) {
                     ImGui::PopFont();
 #ifdef __ANDROID__
                     g_menu_gap = 0;
-                    ImGui::SetCursorPos(ImVec2(0, 185 * hc.R));
+                    ImGui::SetCursorPos(ImVec2(0, ctop));
 #else
                     auto pitch = [&](float gap) { return h + 6 + gap * h + (gap >= 0 ? 2 : 1) * sp; };
                     g_menu_gap = -0.18f;
@@ -2191,9 +2212,9 @@ extern "C" void launcher_run(const char *root) {
 #ifdef __ANDROID__
                 {   // the cards (3, or 4 with Set up game files) in a column above the footer: it scrolls when they
                     // don't fit (a short screen), the controller's cursor brings the selected one into view
-                    float bottom = ds.y - home_footer_h(hc) - 10 * hc.R;
+                    float bottom = home_cards_bottom(hc);
                     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-                    ImGui::BeginChild("##actions", ImVec2(x0 + hc.w, fmaxf(hc.h, bottom - 185 * hc.R)), ImGuiChildFlags_None,
+                    ImGui::BeginChild("##actions", ImVec2(x0 + hc.w, fmaxf(hc.h, bottom - ctop)), ImGuiChildFlags_None,
                                       ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar);
                     ImGui::PopStyleColor();
                     ui_touch_scroll();

@@ -22,6 +22,13 @@ void opt_disable_next(void) { g_next_disabled = true; }
 static int g_indent;
 static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
 void opt_focus_first(bool on) { g_focus_req = on; }
+#ifdef __ANDROID__
+bool opt_take_focus_request(void) {
+    bool r = g_focus_req;
+    g_focus_req = false;
+    return r;
+}
+#endif
 static bool g_held;  // the last row's left / right has been held a while (steppers go faster)
 void opt_indent(int step) { g_indent = g_indent + step < 0 ? 0 : g_indent + step; }
 
@@ -141,23 +148,30 @@ static int pad_step() {
 static void touch_end() {
     // (opt_focus_first: the controller's cursor on this row's control - focused, not activated: SetKeyboardFocusHere
     // turned a slider into a text field, where left / right did nothing and B only ended the typing)
+    bool took = g_take_first;
     if (g_take_first) {
         g_take_first = false;
         ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
         ImGui::SetNavCursorVisible(true);
-        ImGui::SetScrollHereY(0);
+        ImGui::SetScrollY(0);  // (the first row: the page from its top, its section's label too)
     }
+    // the controller's cursor on this card's control: the whole card outlined in gold, as the home screen's cards
+    bool focus = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
     if (ImGui::IsItemFocused()) ui_log_nav(g_row_label);
     ImGui::EndDisabled();
     ImDrawList *dl = ImGui::GetWindowDrawList();
     float R = card_unit(), r = 9 * R;
     ImVec2 a = g_card_at, b(a.x + g_card_w, a.y + g_card_h);
+    static ImGuiID seen;  // (the card the cursor came to: all of it scrolled into view, not only its control)
+    if (focus && ImGui::GetItemID() != seen && !took) ImGui::ScrollToRect(ImGui::GetCurrentWindow(), ImRect(a, b));
+    if (focus) seen = ImGui::GetItemID();
     ImGuiIO &io = ImGui::GetIO();  // (a finger lifted leaves the pointer there: lit only while it touches)
     bool hot = ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
                (io.MouseSource != ImGuiMouseSource_TouchScreen || io.MouseDown[0]);
     g_card_layers.SetCurrentChannel(dl, 0);
     dl->AddRectFilled(a, b, hot ? IM_COL32(28, 66, 54, 255) : IM_COL32(21, 52, 43, 255), r);  // (#15342B)
-    dl->AddRect(a, b, IM_COL32(195, 171, 110, hot ? 110 : 60), r, 0, fmaxf(1, R * 0.6f));
+    if (focus) dl->AddRect(a, b, IM_COL32(239, 207, 137, 230), r, 0, fmaxf(1.5f, R * 1.2f));
+    else dl->AddRect(a, b, IM_COL32(195, 171, 110, hot ? 110 : 60), r, 0, fmaxf(1, R * 0.6f));
     g_card_layers.Merge(dl);
     ImGui::SetCursorScreenPos(ImVec2(a.x, b.y));
     ImGui::Dummy(ImVec2(g_card_w, fmaxf(0, 11 * R - ImGui::GetStyle().ItemSpacing.y)));  // (the cards' gap)

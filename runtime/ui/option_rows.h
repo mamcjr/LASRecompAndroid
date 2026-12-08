@@ -48,4 +48,6 @@ void ui_touch_scroll();
 // inside it. Begin and end it in the same window, around whole groups (ImGui's per-window stacks stay balanced).
 void opt_card_begin(const char *id);
 void opt_card_end(void);
+// Android: a page without option rows takes opt_focus_first's request itself (true once: focus its first control)
+bool opt_take_focus_request(void);
 #endif
