@@ -1975,6 +1975,9 @@ typedef struct {
     bool prep, pcopy, pbda;      // (shader preparation: translated for the global memory mode the game will use)
     uint64_t prep_vh, prep_fh;   // (prepared: its shaders' code hashes)
     _Atomic bool prep_taken;     // (prepared: its compile started - by the preparation's workers or, first, the game's)
+    VkShaderModule vs_alt;  // (LARECOMP_VK_SHADOW_HALF: its vertex shader with the GPU's half conversion, shadow maps)
+    int vs_alt_state;       // 0 not built, 1 built, 2 failed (vs_alt_lock)
+    int8_t has_h2f;         // (its vertex shader converts halves bitwise: 0 unknown, 1 yes, 2 no)
 #endif
 } Prog;
 
@@ -2910,12 +2913,58 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
     k->poly_fill = in->poly_fill;
 }
 
+#ifdef __ANDROID__
+// ---- LARECOMP_VK_SHADOW_HALF (Adreno 5xx: old_adreno; =1 / 0 elsewhere / there): in the shadow maps (depth-only passes of 2048x2048), vertex shaders
+// with the GPU's own half -> float conversion (unpackHalf2x16, exact on all 65536 halves: checked on the GPU) instead
+// of the translator's bitwise h2f - the grass vertex shaders' ~29 conversions a vertex, a dozen operations and two
+// branches each (1088 -> 141 instructions in the machine code). Only there: the depth pre-pass and the lit pass must
+// keep the same conversion (their EQUAL depth test: black dots all over the vegetation otherwise, 2026-11-29); the
+// shadow map is compared with a bias. The variant: a second module of the program's vertex shader (key: poly_fill bit 1).
+static int shadow_half_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_SHADOW_HALF"); on = e ? atoi(e) != 0 : old_adreno(); }
+    return on;
+}
+static pthread_mutex_t vs_alt_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkShaderModule prog_vs_alt(Prog *p) {
+    pthread_mutex_lock(&vs_alt_lock);
+    if (!p->vs_alt_state) {
+        p->vs_alt_state = 2;
+        const char *src = p->vi ? p->vi->msl : NULL;
+        const char *at = src ? strstr(src, "\nuint hpack(vec2 r") : NULL;
+        const char *eol = at ? strchr(at + 1, '\n') : NULL;
+        if (eol && strstr(src, "float h2f(uint h)") && !strstr(src, "#define h2f h2fn")) {
+            static const char defs[] =
+                "\nfloat h2fn(uint h) { return unpackHalf2x16(h).x; }\n"
+                "vec2 hxn(uint v, uint swz) { if (swz == 1u) return vec2(uintBitsToFloat(v)); vec2 h = unpackHalf2x16(v); "
+                "return swz == 2u ? h.xx : (swz == 3u ? h.yy : h); }\n"
+                "#define h2f h2fn\n#define unpack_h2 unpackHalf2x16\n#define hx hxn";
+            size_t a = (size_t)(eol - src), n = strlen(src);
+            char *g = malloc(n + sizeof defs + 1);
+            memcpy(g, src, a); memcpy(g + a, defs, sizeof defs - 1); memcpy(g + a + sizeof defs - 1, src + a, n - a + 1);
+            size_t nv = 0;
+            uint32_t *sv = vk_glsl_to_spirv(g, STAGE_VERTEX, "vs.shadow", &nv);
+            free(g);
+            if (sv) { p->vs_alt = vk_module(sv, nv); free(sv); if (p->vs_alt) p->vs_alt_state = 1; }
+            static int nlog;
+            if (nlog++ < 6) LOG("[shadow-half] vertex shader %llx: %s\n", (unsigned long long)p->code[0], p->vs_alt ? "native halves" : "FAILED");
+        }
+    }
+    VkShaderModule m = p->vs_alt_state == 1 ? p->vs_alt : VK_NULL_HANDLE;
+    pthread_mutex_unlock(&vs_alt_lock);
+    return m;
+}
+#endif
+
 static void build_pipeline(void *arg) {
     Pipe *pp = arg;
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = k->prog->vs, .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = k->prog->fs, .pName = "main"}};
+#ifdef __ANDROID__
+    if (k->poly_fill & 2) { VkShaderModule a = prog_vs_alt(k->prog); if (a) stages[0].module = a; }  // (shadow-map variant)
+#endif
     VkVertexInputAttributeDescription va[32];
     VkVertexInputBindingDescription vb[17];
     VkVertexInputBindingDivisorDescriptionEXT vd[17];
@@ -2938,6 +2987,9 @@ static void build_pipeline(void *arg) {
     VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                                                  .polygonMode = k->poly_fill ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE, .lineWidth = 1};
+#ifdef __ANDROID__
+    rs.polygonMode = (k->poly_fill & 1) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE;  // (bit 1: the shadow-map variant)
+#endif
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                .rasterizationSamples = (VkSampleCountFlagBits)k->samples, .alphaToCoverageEnable = k->a2c};
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -5697,9 +5749,20 @@ static void draw_(CmdRec *r, bool indexed) {
         reuse = !e || atoi(e) != 0;
         verify = getenv("LARECOMP_VK_PIPE_VERIFY") != NULL;
     }
+#ifdef __ANDROID__
+    uint8_t vs_half = 0;
+    if (shadow_half_on() && !st.rt.ncolor && st.rt.depth && st.rt.depth->width == 2048 && st.rt.depth->height == 2048) {
+        if (!pr->has_h2f) pr->has_h2f = pr->vi && pr->vi->msl && strstr(pr->vi->msl, "float h2f(uint h)") &&
+                                        strstr(pr->vi->msl, "\nuint hpack(vec2 r") ? 1 : 2;
+        if (pr->has_h2f == 1) vs_half = 2;
+    }
+#endif
     bool hit = reuse && !pipeline_dirty && last_pipeline &&
                last_pipeline->k.prog == pr && last_pipeline->k.topo_class == cls &&
                (VK_EDS || !memcmp(&last_pipeline->k.fx, &pfx, sizeof pfx));
+#ifdef __ANDROID__
+    hit = hit && (last_pipeline->k.poly_fill & 2) == vs_half;
+#endif
     Pipe *pp = hit ? last_pipeline : NULL;
     if (!hit || verify) {
         uint32_t rt_fmt[8] = {0};
@@ -5710,6 +5773,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples);
         k.fx = pfx;
 #ifdef __ANDROID__
+        k.poly_fill |= vs_half;
         // (consecutive draws mostly share their pipeline: a compare instead of the serial hash of the ~700-byte key)
         static PipeKey last_k;
         static uint64_t last_ph;
