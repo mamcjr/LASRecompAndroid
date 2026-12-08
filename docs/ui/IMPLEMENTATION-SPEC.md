@@ -81,15 +81,15 @@ Do not publish a release solely because the UI compiles. First compare actual re
 
 ## Implementation status (2026-12-07)
 
-Implemented in `launcher.mm`, `menu.mm` and `option_rows.mm`, all under `__ANDROID__` (the desktop's preprocessed sources are unchanged):
+Implemented in `launcher.mm`, `menu.mm`, `option_rows.mm` and `controls_ui.mm`, all under `__ANDROID__` (the desktop's preprocessed sources are unchanged):
 
 - **Home:** cards 420 × 76 reference pixels (9 apart), the whole card is the touch target, title 24 px and description 15 px; brand at the sketch's positions (eyebrow y 38, title 54 px at y 56, rule at y 170, cards from y 185); the footer is anchored at the bottom and the cards sit in a column above it that scrolls when four of them don't fit. The version arrows' touch areas span the card's height.
 - **Settings:** one panel, 88% of the screen and centred (a margin on every side, at the user's request, in place of the earlier full-height window); category rail 27% wide with a small gold CATEGORIES label and 46 px rows (green fill and a gold 4 px marker on the selected one, no row left lit after a finger lifts); gold page heading (26 px) with a divider; a fixed Back bar 53 px high with a drawn arrow and a left-aligned label. The Game Files window takes the same size.
-- **Options:** each `opt_*` row is one outlined card (label upper left, description under it, control on the right and vertically centred, at least 72 px high, 11 px apart); sub-options are no longer indented, so all cards share one left edge.
+- **Options:** each `opt_*` row is one outlined card (label upper left, description under it, control on the right and vertically centred, at least 72 px high, 11 px apart); sub-options are no longer indented, so all cards share one left edge. A card holding only a label centres it, as its control.
+- **Pages that are not option rows:** the Controls page uses the same cards (its movement, controller, button prompt and language rows; the on-screen controls' layout with buttons, sliders and toggles; the controller bindings table and the menu keys in cards of their own), and Saves & files puts each section in one card under its gold label. Both scroll under a fixed page heading, as the option pages.
 
-Checked on the POCO F7 Ultra (3200 × 1440, 20:9) in Portuguese, with two installed releases, and the earlier restyle on the Redmi Note 12 Pro+ (2400 × 1080, 20:9) in English.
+Checked on the POCO F7 Ultra (3200 × 1440, 20:9) in Portuguese, with two installed releases, and the earlier restyle on the Redmi Note 12 Pro+ (2400 × 1080, 20:9) in English. The Controls, Saves & files and Video pages, touch scrolling started on a card, Back to start and the in-game menu (Controls page, the layout editor enabled) were checked on the POCO afterwards.
 
 Remaining deviations and checks not yet done:
 
-- The Controls page's own rows (`menu.mm` `choice` / `hint`) keep their label-and-combo layout with the hint under it, not one card each.
-- 16:9 and 21:9 screens were not rendered (the test phones are 20:9); nor the missing-files (four cards) state, the in-game menu, or the controller focus on the new cards.
+- 16:9 and 21:9 screens were not rendered (the test phones are 20:9); nor the missing-files (four cards) state, the controller bindings table with a controller connected, or the controller focus on the new cards.

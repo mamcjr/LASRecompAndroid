@@ -1535,6 +1535,19 @@ static SDL_Window *g_launcher_win;
 static bool g_files_deleted;  // set here: the start screen goes back to setting the game files up
 static void prelaunch_tab(float sc) {
     const ImVec4 gold = settings_title_color();
+#ifdef __ANDROID__
+    // each section one card under its label, as the option pages (docs/ui/IMPLEMENTATION-SPEC.md); the sections' own
+    // stacks (wrap, disabled) open and close inside them
+    int card = 0;
+    auto heading = [&](const char *t) {
+        (void)gold;
+        if (card) opt_card_end();
+        opt_section(t);
+        char id[16];
+        snprintf(id, sizeof id, "##sect%d", ++card);
+        opt_card_begin(id);
+    };
+#else
     auto heading = [&](const char *t) {
         ImGui::PushFont(g_font_menu);
         ImGui::TextColored(gold, "%s", tr(t));
@@ -1542,7 +1555,11 @@ static void prelaunch_tab(float sc) {
         ImGui::Separator();
         ImGui::Spacing();
     };
+#endif
 #ifdef __ANDROID__
+    // the cards scroll under the page's name, as the option pages (option_rows.mm opt_begin)
+    ImGui::BeginChild("##rows", ImGui::GetContentRegionAvail(), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
+    ui_touch_scroll();
     heading("Saves - Eden / Yuzu / Ryujinx");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Import the folder containing savedata0.bin, or a ZIP of that folder. "
@@ -1813,6 +1830,10 @@ static void prelaunch_tab(float sc) {
         ImGui::SameLine();
         if (ImGui::Button(tr("Use substitute font"))) remove_fonts();
     }
+#ifdef __ANDROID__
+    opt_card_end();
+    ImGui::EndChild();
+#endif
 }
 
 extern "C" void launcher_run(const char *root) {

@@ -8,6 +8,11 @@
 #include "i18n.h"
 #include "imgui.h"
 #include "settings_theme.h"
+#ifdef __ANDROID__
+#include <math.h>
+
+#include "option_rows.h"
+#endif
 
 extern "C" {
 #include "../input_bind.h"
@@ -50,54 +55,42 @@ extern "C" void touch_edit_begin(void);
 extern "C" void touch_layout_reset(void);
 
 // No controller: the on-screen controls' layout instead of bindings (Android has no keyboard to bind, as a rule)
-static void touch_layout_draw(void) {
+static void touch_layout_draw(void) {  // (in option cards, inside the Controls page's rows: menu.mm tab_about)
+    opt_card_begin("##touchnote");
     ImGui::TextUnformatted(tr("No controller connected: the on-screen controls"));
-    ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Move the buttons and the stick where your thumbs like them. Connect a controller to remap "
                                  "its buttons instead."));
-    ImGui::PopTextWrapPos();
-    ImGui::Spacing();
+    opt_card_end();
     bool can = touch_edit_available();
-    ImGui::BeginDisabled(!can);
-    if (ImGui::Button(tr("Edit touch layout"), ImVec2(-1, 0))) touch_edit_begin();
-    ImGui::EndDisabled();
+    if (!can) opt_disable_next();
+    if (opt_button("Edit touch layout", can ? "" : g_settings.touch_controls ? "Get into the game to edit the layout."
+                                                 : "Turn on Touch controls (Video tab) to edit the layout.") && can)
+        touch_edit_begin();
     bool def = true;
     for (int i = 0; i < TOUCH_NCTL; i++) def &= g_settings.touch_pos[i][0] < 0;
-    ImGui::BeginDisabled(def);
-    if (ImGui::Button(tr("Reset layout to defaults"), ImVec2(-1, 0))) touch_layout_reset();
-    ImGui::EndDisabled();
-    if (!can) ImGui::TextDisabled("%s", tr(g_settings.touch_controls ? "Get into the game to edit the layout."
-                                                                     : "Turn on Touch controls (Video tab) to edit the layout."));
-    ImGui::Spacing();
-    float sz = g_settings.touch_scale * 100, op = g_settings.touch_opacity * 100;
-    ImGui::TextUnformatted(tr("Button size"));
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##Size", &sz, 60, 160, "%.0f%%")) g_settings.touch_scale = sz / 100;
-    if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-    ImGui::TextUnformatted(tr("Opacity"));
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##Opacity", &op, 20, 100, "%.0f%%")) g_settings.touch_opacity = op / 100;
-    if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-    ImGui::Spacing();
+    if (def) opt_disable_next();
+    if (opt_button("Reset layout to defaults", "") && !def) touch_layout_reset();
+    // (the sliders: saved once the finger lets go, not at every step of a drag)
+    static bool dirty;
+    float sz = roundf(g_settings.touch_scale * 100), op = roundf(g_settings.touch_opacity * 100);
+    if (opt_slider("Button size", &sz, 60, 160, 5, 100, "%.0f%%", "")) g_settings.touch_scale = sz / 100, dirty = true;
+    if (opt_slider("Opacity", &op, 20, 100, 5, 100, "%.0f%%", "")) g_settings.touch_opacity = op / 100, dirty = true;
+    if (dirty && !ImGui::IsAnyItemActive()) settings_save(), dirty = false;
     // (both from LASRecomp-Android-Plus, MIT)
-    if (ImGui::Checkbox(tr("Fixed stick"), &g_settings.touch_stick_fixed)) settings_save();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("The stick stays where the layout puts it. Off: it starts wherever your thumb lands on the "
-                                 "left of the screen."));
-    ImGui::PopTextWrapPos();
-    if (ImGui::Checkbox(tr("Only the buttons the game uses"), &g_settings.touch_context)) settings_save();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("B, R and L show once Link has the sword, the shield and the Pegasus Boots, X and Y once "
-                                 "an item is on them, and ZL / ZR (the game doesn't use them) only if you moved them. The "
-                                 "item screen and the title show them all."));
-    ImGui::PopTextWrapPos();
+    if (opt_toggle("Fixed stick", &g_settings.touch_stick_fixed, false,
+                   "The stick stays where the layout puts it. Off: it starts wherever your thumb lands on the left of the "
+                   "screen."))
+        settings_save();
+    if (opt_toggle("Only the buttons the game uses", &g_settings.touch_context, true,
+                   "B, R and L show once Link has the sword, the shield and the Pegasus Boots, X and Y once an item is on "
+                   "them, and ZL / ZR (the game doesn't use them) only if you moved them. The item screen and the title "
+                   "show them all."))
+        settings_save();
     // (from LASRecomp-Android-Plus, MIT: ui/touch_controls.mm bubble_ctl)
-    if (ImGui::Checkbox(tr("Buttons with the item icons"), &g_settings.touch_icons)) settings_save();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", tr("Blue bubbles with the game's own icons: the sword on B, the shield on R, the Pegasus Boots "
-                                 "on L and the equipped items on X and Y, with the button's letter on a badge. Off: the "
-                                 "island look."));
-    ImGui::PopTextWrapPos();
+    if (opt_toggle("Buttons with the item icons", &g_settings.touch_icons, false,
+                   "Blue bubbles with the game's own icons: the sword on B, the shield on R, the Pegasus Boots on L and the "
+                   "equipped items on X and Y, with the button's letter on a badge. Off: the island look."))
+        settings_save();
 }
 #endif
 
@@ -106,6 +99,7 @@ extern "C" void controls_bindings_draw(float scale) {
 #ifdef __ANDROID__
     if (!input_pad_present()) { touch_layout_draw(); return; }  // (a gamepad with no axes doesn't count: hle/input.c)
     const bool keys = false;  // (bindings: the controller's only)
+    opt_card_begin("##padnote");  // (the controller, how to bind, the last change: one card; the table another)
 #else
     const bool keys = true;
 #endif
@@ -147,6 +141,10 @@ extern "C" void controls_bindings_draw(float scale) {
         if (kind == 1 || kind == 2 || kind == 5) settings_save();
     }
     if (msg[0]) ImGui::TextColored(settings_title_color(), "%s", msg);
+#ifdef __ANDROID__
+    opt_card_end();
+    opt_card_begin("##bindings");
+#endif
 
     if (ImGui::BeginTable("##binds", keys ? 3 : 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
         ImGui::TableSetupColumn("Switch", ImGuiTableColumnFlags_WidthStretch, 1.0f);
@@ -173,26 +171,28 @@ extern "C" void controls_bindings_draw(float scale) {
         }
         ImGui::EndTable();
     }
-    ImGui::Spacing();
 #ifdef __ANDROID__
+    opt_card_end();
     {   // (hle/bindings.c bind_set_face_by_label; from LASRecomp-Android-Plus)
         bool lbl = bind_face_by_label();
-        if (ImGui::Checkbox(tr("Face buttons by their letters (Xbox-style pads, handhelds)"), &lbl)) {
+        if (opt_toggle("Face buttons by their letters (Xbox-style pads, handhelds)", &lbl, false,
+                       "On: the button labelled A on an Xbox-style pad or handheld (the bottom one; Cross on a PlayStation "
+                       "pad) is the game's A. Off: by position, as on a Switch - A is the right button.")) {
             bind_capture_cancel();
             bind_set_face_by_label(lbl);
             settings_save();
         }
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", tr("On: the button labelled A on an Xbox-style pad or handheld (the bottom one; Cross on a "
-                                     "PlayStation pad) is the game's A. Off: by position, as on a Switch - A is the right "
-                                     "button."));
-        ImGui::PopTextWrapPos();
-        ImGui::Spacing();
     }
-#endif
+    bool pad_default = bind_is_default(BIND_DEV_PAD);
+    if (pad_default) opt_disable_next();
+    if (opt_button("Reset controller to defaults", "") && !pad_default) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
+    opt_card_begin("##bindnote");
+#else
+    ImGui::Spacing();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_PAD));
     if (ImGui::Button(tr("Reset controller to defaults"))) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
     ImGui::EndDisabled();
+#endif
     if (keys) {
         ImGui::SameLine();
         ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
@@ -212,4 +212,7 @@ extern "C" void controls_bindings_draw(float scale) {
                         "locked out. The game's button icons follow the controller bindings.");
 #endif
     ImGui::PopTextWrapPos();
+#ifdef __ANDROID__
+    opt_card_end();
+#endif
 }

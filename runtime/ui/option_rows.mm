@@ -35,7 +35,10 @@ void ui_touch_scroll() {
     static bool dragging;
     ImGuiWindow *window = ImGui::GetCurrentWindow();
     if (io.MouseSource != ImGuiMouseSource_TouchScreen) return;
-    if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+    // (ChildWindows: a swipe that starts on a card - its own child window, opt_card_begin - scrolls the page; the
+    // innermost scrolling window that calls this wins, as each calls it after its parent)
+    if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem |
+                                                           ImGuiHoveredFlags_ChildWindows) &&
         (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || (window->Flags & ImGuiWindowFlags_Popup))) {
         context = ImGui::GetCurrentContext(); owner = window->ID;
         origin = io.MousePos; start_scroll = window->Scroll.y; dragging = false;
@@ -80,10 +83,15 @@ static void touch_begin(const char *label, const char *desc, bool heading = true
     ImDrawList *dl = ImGui::GetWindowDrawList();
     g_card_layers.Split(dl, 2);
     g_card_layers.SetCurrentChannel(dl, 1);
-    float top = at.y + pad, bottom = top;
+    // the text block centred in the card, as the control (a label alone in a card at least 72R high: not at its top)
+    float fh = ImGui::GetFrameHeight(), wrap = w - 2 * pad - cw - gap, th = 0;
+    if (heading) th += ImGui::CalcTextSize(tr(label), NULL, false, wrap).y;
+    if (desc && *desc) th += (heading ? ImGui::GetStyle().ItemSpacing.y : 0) + ImGui::CalcTextSize(tr(desc), NULL, false, wrap).y;
+    float ch = fmaxf(fmaxf(th, fh) + 2 * pad, 72 * R);
+    float top = at.y + fmaxf(pad, (ch - th) * 0.5f), bottom = top;
     if (text) {
         ImGui::SetCursorScreenPos(ImVec2(at.x + pad, top));
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + (w - 2 * pad - cw - gap));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
         if (heading) ImGui::TextUnformatted(tr(label)), bottom = ImGui::GetItemRectMax().y;
         if (desc && *desc) {
             ImGui::SetCursorScreenPos(ImVec2(at.x + pad, ImGui::GetCursorScreenPos().y));  // (wrapped lines: from here too)
@@ -92,14 +100,32 @@ static void touch_begin(const char *label, const char *desc, bool heading = true
         }
         ImGui::PopTextWrapPos();
     }
-    float fh = ImGui::GetFrameHeight();
-    g_card_h = fmaxf(fmaxf(bottom - top, fh) + 2 * pad, 72 * R);
+    g_card_h = fmaxf(ch, bottom - at.y + pad);
     g_card_at = at, g_card_w = w;
     ImGui::SetCursorScreenPos(ImVec2(at.x + w - pad - cw, at.y + (g_card_h - fh) * 0.5f));
     ImGui::BeginDisabled(g_next_disabled);
     g_next_disabled = false;
     ImGui::SetNextItemWidth(cw);
 }
+void opt_card_begin(const char *id) {
+    float R = card_unit();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.082f, 0.204f, 0.169f, 1));  // (#15342B, as the option cards)
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.765f, 0.671f, 0.431f, 0.24f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 9 * R);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, fmaxf(1, R * 0.6f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * R, 14 * R));
+    ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                      ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PushTextWrapPos(0);
+}
+void opt_card_end(void) {
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0, fmaxf(0, 11 * card_unit() - ImGui::GetStyle().ItemSpacing.y * 2)));  // (the cards' gap)
+}
+
 // A controller on a value (the combo or slider just drawn, focused and closed): left / right step it, as the desktop's
 // rows do - its own keys while focused, so navigation doesn't move off sideways. -1 / +1, or 0.
 static int pad_step() {
@@ -134,7 +160,7 @@ static void touch_end() {
     dl->AddRect(a, b, IM_COL32(195, 171, 110, hot ? 110 : 60), r, 0, fmaxf(1, R * 0.6f));
     g_card_layers.Merge(dl);
     ImGui::SetCursorScreenPos(ImVec2(a.x, b.y));
-    ImGui::Dummy(ImVec2(g_card_w, 11 * R - ImGui::GetStyle().ItemSpacing.y));  // (the cards' gap)
+    ImGui::Dummy(ImVec2(g_card_w, fmaxf(0, 11 * R - ImGui::GetStyle().ItemSpacing.y)));  // (the cards' gap)
     ImGui::PopID();
 }
 #endif

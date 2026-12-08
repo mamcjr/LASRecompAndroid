@@ -43,3 +43,9 @@ void opt_focus_first(bool on);
 
 // Android: call inside each scrollable child before drawing its controls.
 void ui_touch_scroll();
+#ifdef __ANDROID__
+// Android: any content in one card, as the option rows' (a page's section of buttons, a table, help text). Text wraps
+// inside it. Begin and end it in the same window, around whole groups (ImGui's per-window stacks stay balanced).
+void opt_card_begin(const char *id);
+void opt_card_end(void);
+#endif

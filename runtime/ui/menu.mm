@@ -756,6 +756,78 @@ static void tab_quit(float scale, bool in_game) {
     opt_end();
 }
 
+#ifdef __ANDROID__
+// Controls, as the other pages: one card per option (docs/ui/IMPLEMENTATION-SPEC.md) - the same settings, their
+// hints as the cards' descriptions; the bindings / touch layout (controls_ui.mm) and the menu's keys in cards too
+static void tab_about(void) {
+    opt_begin("##controls", ImGui::GetFontSize() / 34);
+    opt_section("Movement");
+    opt_toggle("D-pad moves Link", &g_settings.dpad_move, false, "");
+    opt_toggle("360-degree movement", &g_settings.move_360, false,
+               "Link walks in the exact direction of the stick instead of snapping to 8 directions.");
+    opt_section("Controller");  // (the game's vibration: hle/input.c input_rumble_poll; upstream's Rumble and Intensity)
+    opt_toggle("Rumble", &g_settings.rumble, true, "The game's vibration on the controller's motors.");
+    if (g_settings.rumble) {
+        static const char *const pct[] = {"25%", "50%", "75%", "100%"};
+        int i = g_settings.rumble_strength / 25 - 1;
+        if (i < 0 || i > 3) i = 3;
+        if (opt_choice("Intensity", &i, pct, 4, 3, "")) g_settings.rumble_strength = (i + 1) * 25;
+        opt_toggle("Phone's motor when the controller has none", &g_settings.rumble_phone, false,
+                   "Some controllers don't show their motors to Android, and handhelds' built-in controls vibrate through "
+                   "the device's motor: this plays the rumble there instead (touch play too).");
+    }
+    {   // (hle/input.c recompute_pad: the controller's sticks; the touch stick keeps its own)
+        static const char *const dzn[] = {"Off", "5%", "10%", "15%", "20%", "25%", "30%", "40%"};
+        static const int dzv[] = {0, 5, 10, 15, 20, 25, 30, 40};
+        int i = 0, v = (int)lroundf(g_settings.stick_deadzone * 100);
+        for (int j = 0; j < 8; j++)
+            if (abs(dzv[j] - v) < abs(dzv[i] - v)) i = j;
+        if (opt_choice("Stick dead zone", &i, dzn, 8, 0,
+                       "A stick held this close to the centre counts as centred, for worn sticks that move Link or the "
+                       "camera on their own (drift). Off: only the game's own."))
+            g_settings.stick_deadzone = dzv[i] / 100.0f;
+        static const char *const adn[] = {"Off", "5%", "10%", "15%", "20%", "25%", "30%"};
+        i = 0, v = (int)lroundf(g_settings.stick_anti_deadzone * 100);
+        for (int j = 0; j < 7; j++)
+            if (abs(j * 5 - v) < abs(i * 5 - v)) i = j;
+        if (opt_choice("Stick anti dead zone", &i, adn, 7, 0,
+                       "For games that ignore small stick movements: a controller's stick that moves past its dead zone "
+                       "starts at this much of its travel instead of at nothing. Off: the stick reads as it is. Not used "
+                       "by the touch stick."))
+            g_settings.stick_anti_deadzone = i * 5 / 100.0f;
+    }
+    opt_section("Button prompts");
+    {
+        static const char *const fam[] = {"Nintendo", "Xbox", "PlayStation"};
+        char autol[64];
+        snprintf(autol, sizeof autol, tr("Auto (%s)"), fam[input_pad_family() % 3]);
+        const char *names[] = {autol, "Nintendo", "Xbox", "PlayStation"};
+        opt_choice("Button icons", &g_settings.prompts, names, 4, 0, "");
+    }
+    opt_section("System language");
+    {
+        // what the game is told the console's language is: its text follows this (runtime/settings.c)
+        char autol[64];
+        snprintf(autol, sizeof autol, tr("Auto (%s)"), tr(settings_language_name()));
+        const char *names[N_LANGUAGES];
+        names[0] = autol;
+        for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
+        if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
+                       "The game's text language, as its own system setting. Applies when the game restarts: Quit -> "
+                       "Title screen, then Play."))
+            settings_save();
+    }
+    opt_section("Controls");
+    controls_bindings_draw(ImGui::GetFontSize() / 34);
+    opt_section("Menu");
+    opt_card_begin("##menukeys");
+    ImGui::TextUnformatted(tr("Open / close this menu:  the menu button on the screen, the back button, or the controller's "
+                              "Home / Xbox / PlayStation button, or Back + Start"));
+    ImGui::TextUnformatted(tr("Switch tabs:  L / R        Back:  B"));
+    opt_card_end();
+    opt_end();
+}
+#else
 static void tab_about(void) {
     header("Movement");
     toggle("D-pad moves Link", &g_settings.dpad_move);
@@ -830,6 +902,7 @@ static void tab_about(void) {
     ImGui::TextUnformatted("Fullscreen:  F11 / Alt+Enter");
 #endif
 }
+#endif
 
 extern "C" bool inventory_overlay_wanted(void);
 extern "C" bool tracker_overlay_wanted(void);
