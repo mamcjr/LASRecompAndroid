@@ -88,8 +88,8 @@ Implemented in `launcher.mm`, `menu.mm`, `option_rows.mm` and `controls_ui.mm`, 
 - **Options:** each `opt_*` row is one outlined card (label upper left, description under it, control on the right and vertically centred, at least 72 px high, 11 px apart); sub-options are no longer indented, so all cards share one left edge. A card holding only a label centres it, as its control.
 - **Pages that are not option rows:** the Controls page uses the same cards (its movement, controller, button prompt and language rows; the on-screen controls' layout with buttons, sliders and toggles; the controller bindings table and the menu keys in cards of their own), and Saves & files puts each section in one card under its gold label. Both scroll under a fixed page heading, as the option pages.
 
-Checked on the POCO F7 Ultra (3200 × 1440, 20:9) in Portuguese, with two installed releases, and the earlier restyle on the Redmi Note 12 Pro+ (2400 × 1080, 20:9) in English. The Controls, Saves & files and Video pages, touch scrolling started on a card, Back to start and the in-game menu (Controls page, the layout editor enabled) were checked on the POCO afterwards.
+Checked on the POCO F7 Ultra (3200 × 1440, 20:9) in Portuguese, with two installed releases, and the earlier restyle on the Redmi Note 12 Pro+ (2400 × 1080, 20:9) in English. The Controls, Saves & files and Video pages, touch scrolling started on a card, Back to start and the in-game menu (Controls page, the layout editor enabled) were checked on the POCO afterwards. The home screen and Settings were also rendered at 16:9 (2560 × 1440) and 21:9 (3200 × 1372) on it: the cards, the 88% panel and the Back bar keep their proportions.
 
 Remaining deviations and checks not yet done:
 
-- 16:9 and 21:9 screens were not rendered (the test phones are 20:9); nor the missing-files (four cards) state, the controller bindings table with a controller connected, or the controller focus on the new cards.
+- Not yet seen: the missing-files (four cards) state, the controller bindings table with a controller connected, or the controller focus on the new cards.
