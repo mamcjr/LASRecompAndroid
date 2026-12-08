@@ -613,7 +613,13 @@ static bool old_adreno(void) {
     return false;
 #endif
 }
+#ifdef __ANDROID__
+void vk_owed_flush(void);
+#endif
 VkCommandBuffer vk_cmd(void) {
+#ifdef __ANDROID__
+    vk_owed_flush();  // (a clear-only pass owed to the next pass: anything else recorded first runs it)
+#endif
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(&s->main, &s->main_begun);
@@ -731,6 +737,9 @@ void vk_gpuprof_report(void) {
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
+#ifdef __ANDROID__
+    vk_owed_flush();
+#endif
     (void)extra;
     vk_end_pass();
     Sub *s = sub();
@@ -1359,6 +1368,59 @@ static inline bool ss_need(uint32_t bit, bool same) {
     return true;
 }
 
+#ifdef __ANDROID__
+// A pass is opened on the GPU at its first draw (pass_commit), not when the targets are set (begin_pass): a full-size
+// clear before that becomes the attachment's load operation (CLEAR: a tiler doesn't read the target back from memory
+// to clear it - the 2048x2048 shadow map, the cleared colour targets), and a pass with nothing in it is not opened at
+// all. Adreno 5xx (old_adreno); LARECOMP_VK_LAZY_PASS=1 / 0 elsewhere / there.
+static struct {
+    bool on;  // a pass is waiting for its first draw
+    VkRenderingAttachmentInfo ca[8], da, sa;
+    VkRenderingInfo ri;
+    bool cleared;  // a clear became a load operation: the pass must run even with no draw
+} pend;
+static int lazy_pass = -1;
+static RtState pass_rt;  // (the targets the open pass was begun with: st.rt may already be the next pass's)
+static void pass_commit(void) {
+    if (!pend.on) return;
+    pend.on = false;
+    pend.ri.pColorAttachments = pend.ca;
+    if (pend.ri.pDepthAttachment) pend.ri.pDepthAttachment = &pend.da;
+    if (pend.ri.pStencilAttachment) pend.ri.pStencilAttachment = &pend.sa;
+    vk_begin_rendering(vk_cmd(), &pend.ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                       (VkSampleCountFlagBits)pass_samples);
+    stat_passes++;
+}
+
+// A pass that only cleared its targets (no draw) is not run on its own when the next pass has the very same targets:
+// its clears become that pass's load operations (one pass instead of two: no store then reload of the targets).
+// Anything else recorded in between (vk_cmd), a submission, or other targets: it runs first, as it was.
+// Adreno 5xx (old_adreno); LARECOMP_VK_MERGE_CLEARS=1 / 0 elsewhere / there.
+static struct {
+    bool on;
+    VkRenderingAttachmentInfo ca[8], da, sa;
+    VkRenderingInfo ri;
+    RtState rt;
+    VkFormat color[8], depth, stencil;
+    uint32_t ncolor, samples;
+} owed;
+static int owed_hold;
+static void owed_flush(void) {
+    if (!owed.on) return;
+    owed.on = false;
+    owed_hold++;
+    owed.ri.pColorAttachments = owed.ca;
+    if (owed.ri.pDepthAttachment) owed.ri.pDepthAttachment = &owed.da;
+    if (owed.ri.pStencilAttachment) owed.ri.pStencilAttachment = &owed.sa;
+    VkCommandBuffer cb = vk_cmd();
+    vk_begin_rendering(cb, &owed.ri, owed.color, owed.depth != VK_FORMAT_UNDEFINED ? owed.depth : owed.stencil,
+                       (VkSampleCountFlagBits)owed.samples);
+    vk_end_rendering(cb);
+    stat_passes++;
+    owed_hold--;
+}
+void vk_owed_flush(void) { if (!owed_hold) owed_flush(); }  // (vk_cmd, vk_submit_extra)
+#endif
 static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
@@ -1458,6 +1520,29 @@ static bool ds_scaled_copy(TexBackend *s, TexBackend *d, uint32_t slv, uint32_t 
 
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
+#ifdef __ANDROID__
+    if (pend.on && !pend.cleared) {  // (nothing drawn or cleared: no pass)
+        pend.on = false;
+        in_pass = false;
+        return;
+    }
+    static int merge_clears = -1;
+    if (merge_clears < 0) { const char *e = getenv("LARECOMP_VK_MERGE_CLEARS"); merge_clears = e ? atoi(e) != 0 : old_adreno(); }
+    if (pend.on && merge_clears) {  // (cleared, nothing drawn: owed to the next pass, if it has the same targets)
+        owed_hold++;
+        owed_flush();
+        owed.on = true;
+        memcpy(owed.ca, pend.ca, sizeof owed.ca);
+        owed.da = pend.da; owed.sa = pend.sa; owed.ri = pend.ri; owed.rt = pass_rt;
+        memcpy(owed.color, pass_color, sizeof owed.color);
+        owed.depth = pass_depth; owed.stencil = pass_stencil; owed.ncolor = pass_ncolor; owed.samples = pass_samples;
+        pend.on = false;
+        in_pass = false;
+        owed_hold--;
+        return;
+    }
+    pass_commit();
+#endif
     if (prof && line < 4096) prof_end_line[line]++;
     vk_end_rendering(vk_cmd());
     in_pass = false;
@@ -1480,6 +1565,11 @@ static void begin_pass(void) {
     pipeline_dirty = true;
     vk_end_pass();
 #ifdef __ANDROID__
+    owed_hold++;
+    bool merge_owed = owed.on && lazy_pass > 0 && !memcmp(&owed.rt, &st.rt, sizeof st.rt);
+    if (owed.on && !merge_owed) { owed_hold--; owed_flush(); owed_hold++; }
+#endif
+#ifdef __ANDROID__
     {   // LARECOMP_VK_ASYNC: the GPU starts on a frame while the render thread still translates the rest of it - a
         // submission at a pass boundary (no pass split: on a tiler that would store and reload its tiles) once
         // LARECOMP_VK_CHUNK_US of translation has gone by. Translating a whole frame and then running it on the GPU
@@ -1496,7 +1586,8 @@ static void begin_pass(void) {
             // translated - CPU then GPU in series, 20 fps on the intro; in chunks they overlap: 26-30 fps)
             chunk = e ? atol(e) : vk_driver_is_qualcomm() && !old_adreno() ? 0 : 2000;
         }
-        if (chunk > 0 && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
+        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it)
+        if (chunk > 0 && !owed.on && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
             renderer_submit();
     }
 #endif
@@ -1570,12 +1661,45 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+#ifdef __ANDROID__
+    if (lazy_pass < 0) { const char *e = getenv("LARECOMP_VK_LAZY_PASS"); lazy_pass = e ? atoi(e) != 0 : old_adreno(); }
+    if (lazy_pass) {
+        memcpy(pend.ca, ca, sizeof ca);
+        pend.da = da; pend.sa = sa; pend.ri = ri;
+        pend.on = true; pend.cleared = false;
+        if (merge_owed && owed.on) {  // (same targets: the owed clears are this pass's load operations)
+            for (uint32_t i = 0; i < 8 && i < pend.ri.colorAttachmentCount; i++)
+                if (owed.ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && pend.ca[i].imageView == owed.ca[i].imageView) {
+                    pend.ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; pend.ca[i].clearValue = owed.ca[i].clearValue;
+                }
+            if (owed.ri.pDepthAttachment && owed.da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && pend.ri.pDepthAttachment &&
+                pend.da.imageView == owed.da.imageView) { pend.da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; pend.da.clearValue = owed.da.clearValue; }
+            if (owed.ri.pStencilAttachment && owed.sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && pend.ri.pStencilAttachment &&
+                pend.sa.imageView == owed.sa.imageView) {
+                pend.sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; pend.sa.clearValue.depthStencil.stencil = owed.sa.clearValue.depthStencil.stencil;
+            }
+            pend.cleared = true;
+            owed.on = false;
+        }
+        pass_rt = st.rt;
+    } else {
+        vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                           (VkSampleCountFlagBits)pass_samples);
+        stat_passes++;
+    }
+#else
     vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
                        (VkSampleCountFlagBits)pass_samples);
+#endif
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
+#ifdef __ANDROID__
+    owed_hold--;
+    if (owed.on) owed_flush();  // (not merged: begun at once - can't happen after the views matched, but never lost)
+#else
     stat_passes++;
+#endif
 }
 
 static void pass_size(int *w, int *h) {
@@ -1748,6 +1872,28 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+#ifdef __ANDROID__
+    if (simple && pend.on && !rect.offset.x && !rect.offset.y && rect.extent.width == pend.ri.renderArea.extent.width &&
+        rect.extent.height == pend.ri.renderArea.extent.height) {  // (before the first draw: the load operation)
+        if (index >= 0 && pend.ca[index].imageView) {
+            pend.ca[index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(pend.ca[index].clearValue.color.float32, color, 16);
+            pend.cleared = true;
+        }
+        if (depth && pend.ri.pDepthAttachment) {
+            pend.da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pend.da.clearValue.depthStencil.depth = dval;
+            pend.cleared = true;
+        }
+        if (stencil && pend.ri.pStencilAttachment) {
+            pend.sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            pend.sa.clearValue.depthStencil.stencil = sval;
+            pend.cleared = true;
+        }
+        return;
+    }
+    pass_commit();
+#endif
     if (simple) {
         VkClearAttachment a[2];
         uint32_t n = 0;
@@ -5478,6 +5624,9 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
+    pass_commit();
+#endif
     VkCommandBuffer cb = vk_cmd();
 
     uint32_t mode = (uint32_t)r->x[0];
