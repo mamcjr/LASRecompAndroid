@@ -610,9 +610,13 @@ static bool old_adreno(void) {
     return false;
 #endif
 }
+#ifdef __ANDROID__
 void vk_owed_flush(void);
+#endif
 VkCommandBuffer vk_cmd(void) {
+#ifdef __ANDROID__
     vk_owed_flush();  // (a clear-only pass owed to the next pass: anything else recorded first runs it)
+#endif
     Sub *s = sub();
     if (!s->main_begun) {
         begin_cb(&s->main, &s->main_begun);
@@ -730,7 +734,9 @@ void vk_gpuprof_report(void) {
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
+#ifdef __ANDROID__
     vk_owed_flush();
+#endif
     (void)extra;
     vk_end_pass();
     Sub *s = sub();
@@ -1350,6 +1356,7 @@ static inline bool ss_need(uint32_t bit, bool same) {
     return true;
 }
 
+#ifdef __ANDROID__
 // A pass is opened on the GPU at its first draw (pass_commit), not when the targets are set (begin_pass): a full-size
 // clear before that becomes the attachment's load operation (CLEAR: a tiler doesn't read the target back from memory
 // to clear it - the 2048x2048 shadow map, the cleared colour targets), and a pass with nothing in it is not opened at
@@ -1401,6 +1408,7 @@ static void owed_flush(void) {
     owed_hold--;
 }
 void vk_owed_flush(void) { if (!owed_hold) owed_flush(); }  // (vk_cmd, vk_submit_extra)
+#endif
 static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
@@ -1500,6 +1508,7 @@ static bool ds_scaled_copy(TexBackend *s, TexBackend *d, uint32_t slv, uint32_t 
 
 static void vk_end_pass_at(int line) {
     if (!in_pass) return;
+#ifdef __ANDROID__
     if (pend.on && !pend.cleared) {  // (nothing drawn or cleared: no pass)
         pend.on = false;
         in_pass = false;
@@ -1521,6 +1530,7 @@ static void vk_end_pass_at(int line) {
         return;
     }
     pass_commit();
+#endif
     if (prof && line < 4096) prof_end_line[line]++;
     vk_end_rendering(vk_cmd());
     in_pass = false;
@@ -1542,9 +1552,11 @@ static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     pipeline_dirty = true;
     vk_end_pass();
+#ifdef __ANDROID__
     owed_hold++;
     bool merge_owed = owed.on && lazy_pass > 0 && !memcmp(&owed.rt, &st.rt, sizeof st.rt);
     if (owed.on && !merge_owed) { owed_hold--; owed_flush(); owed_hold++; }
+#endif
 #ifdef __ANDROID__
     {   // LARECOMP_VK_ASYNC: the GPU starts on a frame while the render thread still translates the rest of it - a
         // submission at a pass boundary (no pass split: on a tiler that would store and reload its tiles) once
@@ -1635,6 +1647,7 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+#ifdef __ANDROID__
     if (lazy_pass < 0) { const char *e = getenv("LARECOMP_VK_LAZY_PASS"); lazy_pass = e ? atoi(e) != 0 : old_adreno(); }
     if (lazy_pass) {
         memcpy(pend.ca, ca, sizeof ca);
@@ -1660,11 +1673,19 @@ static void begin_pass(void) {
                            (VkSampleCountFlagBits)pass_samples);
         stat_passes++;
     }
+#else
+    vk_begin_rendering(cb, &ri, pass_color, pass_depth != VK_FORMAT_UNDEFINED ? pass_depth : pass_stencil,
+                       (VkSampleCountFlagBits)pass_samples);
+#endif
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
+#ifdef __ANDROID__
     owed_hold--;
     if (owed.on) owed_flush();  // (not merged: begun at once - can't happen after the views matched, but never lost)
+#else
+    stat_passes++;
+#endif
 }
 
 static void pass_size(int *w, int *h) {
@@ -1837,6 +1858,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
     if (!rect.extent.width || !rect.extent.height) return;
     if (index >= 0 && (index >= (int)pass_ncolor || pass_color[index] == VK_FORMAT_UNDEFINED)) return;
     bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+#ifdef __ANDROID__
     if (simple && pend.on && !rect.offset.x && !rect.offset.y && rect.extent.width == pend.ri.renderArea.extent.width &&
         rect.extent.height == pend.ri.renderArea.extent.height) {  // (before the first draw: the load operation)
         if (index >= 0 && pend.ca[index].imageView) {
@@ -1857,6 +1879,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         return;
     }
     pass_commit();
+#endif
     if (simple) {
         VkClearAttachment a[2];
         uint32_t n = 0;
@@ -5382,7 +5405,9 @@ static void draw_(CmdRec *r, bool indexed) {
         gres_premerge((pr->vi->uses_gmem_map ? 1u : 0u) | (pr->fi->uses_gmem_map ? 2u : 0u));  // (before the pass opens)
 #endif
     begin_pass();
+#ifdef __ANDROID__
     pass_commit();
+#endif
     VkCommandBuffer cb = vk_cmd();
 
     uint32_t mode = (uint32_t)r->x[0];
