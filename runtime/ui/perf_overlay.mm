@@ -1,8 +1,9 @@
 // Performance overlay on Android (the in-game menu's Show FPS, ui/menu.mm; on by default there), like the ones Android
 // emulators show: frame rate and frame time with a graph and 48 s charts, CPU clusters with their clock caps and this
-// app's CPU share, the GPU (its maker, Turnip, the driver package) with its time a frame, load and clock, memory,
-// temperatures, battery power and Android's thermal state (runtime/platform/android.c plat_device_stats; the battery
-// and thermal state come from the activity, LASRecompActivity.reportDeviceStats). Hidden while the menu is open.
+// app's CPU share, the GPU (its maker, a custom driver - TURNIP, PANVK, ... - and its package) with its time a frame,
+// load and clock, memory, temperatures, battery power and Android's thermal state (runtime/platform/android.c
+// plat_device_stats; the battery and thermal state come from the activity, LASRecompActivity.reportDeviceStats).
+// Hidden while the menu is open.
 // Settings (Video > Overlay settings): style, size 40-150 %, opacity 20-100 % and a switch per item
 // (g_settings.overlay_*). A finger drags it anywhere and a double tap switches full / compact (ui/touch_controls.mm).
 #ifdef __ANDROID__
@@ -22,6 +23,7 @@ uint64_t vk_cum_wait_ns(void);  // vulkan/exec.c
 uint64_t vk_gpu_busy_ns(void);  // vulkan/exec.c: the GPU's time working, all submissions so far
 const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
 const char *vk_driver_package(void);  // vulkan/android_driver.c: the custom driver's package, "" the system's
+const char *vk_driver_badge(const char **full);  // vulkan/device.c: a custom driver's badge (TURNIP...), "" the system's
 bool fg_enabled(void);  // vulkan/framegen.c: frame generation on
 uint64_t fg_generated_frames(void);  // its in-between frames so far
 }
@@ -162,7 +164,7 @@ static void gpu_load_clock(int *pct, int *mhz) {
     if (*pct > 100) *pct = -1;
 }
 
-// A label on a colored pill (the GPU's maker, TURNIP), then on the same line
+// A label on a colored pill (the GPU's maker, the custom driver), then on the same line
 static void badge(const char *s, ImU32 fill) {
     ImVec2 p = ImGui::GetCursorScreenPos(), z = ImGui::CalcTextSize(s);
     float pad = ImGui::GetFontSize() * 0.25f;
@@ -309,11 +311,11 @@ void perf_overlay_draw(ImVec2 display, float scale) {
     float gw = 260 * scale * k;  // (graph width; the charts tall enough for their label)
     float ch = fmaxf(26 * scale * k, ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().FramePadding.y + 2);
 
-    if (items & OVERLAY_GPU) {  // the GPU's maker, TURNIP, the driver package
-        const char *gpu = vk_gpu_desc(), *pkg = vk_driver_package();
+    if (items & OVERLAY_GPU) {  // the GPU's maker, the custom driver (TURNIP, PANVK, RADV...), the driver package
+        const char *gpu = vk_gpu_desc(), *pkg = vk_driver_package(), *drv = vk_driver_badge(NULL);
         ImU32 fill;
         if (const char *b = brand(gpu, &fill)) badge(b, fill);
-        if (strstr(gpu, "Turnip")) badge("TURNIP", IM_COL32(214, 92, 26, 235));
+        if (*drv) badge(drv, IM_COL32(214, 92, 26, 235));  // (not with the system driver)
         ImGui::TextDisabled("%s", pkg && *pkg ? pkg : "system driver");
     }
     if (items & OVERLAY_FPS) {

@@ -2233,13 +2233,55 @@ void vk_driver_properties(VkPhysicalDeviceDriverProperties *d) {
     } else snprintf(d->driverName, sizeof d->driverName, "unknown");
 }
 
-// For the performance overlay (ui/perf_overlay.mm): the GPU and its driver, short ("Adreno (TM) 830 - Turnip").
+// For the performance overlay (ui/perf_overlay.mm): the custom driver in use, short for its badge ("TURNIP", "PANVK",
+// "RADV", ...) and *full for the GPU line ("Turnip (Mesa)"); "" with the system driver (no badge)
+bool vk_driver_custom(void);  // vulkan/android_driver.c
+const char *vk_driver_badge(const char **full) {
+    static char badge[32], name[64];
+    static bool done;
+    if (full) *full = name;
+    if (done || !g_vk.phys) return badge;
+    done = true;
+    if (!vk_driver_custom()) return badge;
+    VkPhysicalDeviceDriverProperties d;
+    vk_driver_properties(&d);
+    static const struct { VkDriverId id; const char *badge, *name; } known[] = {
+        {VK_DRIVER_ID_MESA_TURNIP, "TURNIP", "Turnip (Mesa)"},
+        {VK_DRIVER_ID_MESA_PANVK, "PANVK", "PanVK (Mesa)"},
+        {VK_DRIVER_ID_MESA_RADV, "RADV", "RADV (Mesa)"},
+        {VK_DRIVER_ID_MESA_NVK, "NVK", "NVK (Mesa)"},
+        {VK_DRIVER_ID_MESA_V3DV, "V3DV", "V3DV (Mesa)"},
+        {VK_DRIVER_ID_MESA_VENUS, "VENUS", "Venus (Mesa)"},
+        {VK_DRIVER_ID_MESA_LLVMPIPE, "LAVAPIPE", "Lavapipe (Mesa)"},
+        {VK_DRIVER_ID_QUALCOMM_PROPRIETARY, "ADRENO", "Qualcomm (custom)"},
+        {VK_DRIVER_ID_ARM_PROPRIETARY, "MALI", "Arm (custom)"},
+    };
+    for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if (d.driverID == known[i].id) {
+            snprintf(badge, sizeof badge, "%s", known[i].badge);
+            snprintf(name, sizeof name, "%s", known[i].name);
+            return badge;
+        }
+    // another driver: its name's first word in capitals
+    size_t n = 0;
+    while (d.driverName[n] && d.driverName[n] != ' ' && n < sizeof badge - 1) {
+        char c = d.driverName[n];
+        badge[n++] = c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+    }
+    badge[n] = 0;
+    if (!n) snprintf(badge, sizeof badge, "CUSTOM");
+    snprintf(name, sizeof name, "%s", d.driverName);
+    return badge;
+}
+
+// For the performance overlay (ui/perf_overlay.mm): the GPU and its driver, short ("Adreno (TM) 830 - Turnip (Mesa)").
 const char *vk_gpu_desc(void) {
     static char s[160];
     if (s[0] || !g_vk.phys) return s;
     VkPhysicalDeviceDriverProperties d;
     vk_driver_properties(&d);
-    const char *drv = strstr(d.driverName, "turnip") ? "Turnip" : strstr(d.driverName, "Qualcomm") ? "Qualcomm" : d.driverName;
+    const char *full, *drv = strstr(d.driverName, "turnip") ? "Turnip" : strstr(d.driverName, "Qualcomm") ? "Qualcomm" : d.driverName;
+    if (*vk_driver_badge(&full) && *full) drv = full;  // (a custom driver: its full name)
     snprintf(s, sizeof s, "%s - %s", g_vk.props.deviceName, drv);
     return s;
 }

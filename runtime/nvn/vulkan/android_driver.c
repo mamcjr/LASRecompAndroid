@@ -43,6 +43,10 @@ static bool driver_has_gpu(PFN_vkGetInstanceProcAddr gipa) {
 // picked, without .zip) when it is the one in use, else "" (the system driver): the performance overlay names it
 static char g_pkg[96];
 const char *vk_driver_package(void) { return g_pkg; }
+// A custom driver (the user's choice, loaded through adrenotools and offering a GPU) is the one in use, not the
+// system's libvulkan.so: the performance overlay then names it on a badge (device.c vk_driver_badge)
+static bool g_custom;
+bool vk_driver_custom(void) { return g_custom; }
 
 void vk_android_load(void) {
     void *lib = NULL;
@@ -59,6 +63,7 @@ void vk_android_load(void) {
             LOG("[vk] driver %s: no Vulkan GPU it supports here - using the system driver\n", drv);
             lib = NULL;  // (left loaded: a driver doesn't always unload cleanly)
         }
+        g_custom = lib != NULL;
         if (lib && slash) {  // (the folder's name: the path's piece before the library's)
             const char *b = slash;
             while (b > drv && b[-1] != '/') b--;
