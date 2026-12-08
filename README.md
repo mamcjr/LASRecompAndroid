@@ -42,6 +42,19 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
 
 > **Pix (Brazil only — random key):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## New in 0.5.13
+
+A new home screen and settings layout, first support for Adreno 5xx GPUs, a Mali lighting fix, and many improvements from my other ports.
+
+[Download the v0.5.13 preview APK](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.13).
+
+- **New layout**: the home screen, the settings pages and the in-game menu use option cards that fit 16:9 to 21:9 screens; a controller moves between whole cards.
+- **Adreno 5xx** (by ES-Six, #26, #29, #30, #40): the game starts and draws correctly on Qualcomm's Vulkan 1.0/1.1 driver (Adreno 540), with optimizations for that GPU only. Still slow there; not tested here.
+- **Mali lighting** (#2, found by ES-Six in #27): lights in houses and dungeons no longer read as zero in most frames.
+- **From my other ports**: an exit notice on the next start, "Choose driver" in the icon's long-press menu, driver variables, Wait for the screen (FIFO), controller rumble, stick dead zones, overlay size and items, 60→30 fps while the phone is too hot, a pipeline limit on Mali and 6 GB phones, and more (see the release notes).
+
+Validation: on the POCO F7 Ultra, the new layout at 20:9, 16:9 and 21:9 with controller focus, the shader preparation and the overlay; 60 fps on the beach. Controller rumble, Adreno 5xx and the Mali-only changes weren't tested on a real device here.
+
 ## New in 0.5.12
 
 Fixes for missing draws on slower GPUs after the shader preparation is skipped, for the memory path Mali GPUs use, and better crash logs.

@@ -42,6 +42,19 @@ A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de 
 
 > **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## Novidades da 0.5.13
+
+Uma tela inicial e configurações com layout novo, o primeiro suporte às GPUs Adreno 5xx, uma correção de iluminação na Mali e várias melhorias dos meus outros ports.
+
+[Baixe o APK de preview v0.5.13](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.13).
+
+- **Layout novo**: a tela inicial, as páginas de configuração e o menu do jogo usam cartões de opção que cabem em telas de 16:9 a 21:9; o controle passa de um cartão inteiro para outro.
+- **Adreno 5xx** (do ES-Six, #26, #29, #30, #40): o jogo abre e desenha corretamente no driver Vulkan 1.0/1.1 da Qualcomm (Adreno 540), com otimizações só para essa GPU. Ainda é lento nela; não testado aqui.
+- **Luz na Mali** (#2, encontrado pelo ES-Six no #27): as luzes em casas e masmorras não são mais lidas como zero na maioria dos quadros.
+- **Dos meus outros ports**: aviso de fechamento na próxima abertura, "Escolher driver" no toque longo do ícone, variáveis do driver, Esperar a tela (FIFO), vibração do controle, zonas mortas dos analógicos, tamanho e itens do overlay, 60→30 fps enquanto o celular está quente demais, limite de pipelines na Mali e em celulares de 6 GB, e mais (veja as notas da versão).
+
+Validação: no POCO F7 Ultra, o layout novo em 20:9, 16:9 e 21:9 com foco pelo controle, a preparação dos shaders e o overlay; 60 fps na praia. A vibração do controle, o Adreno 5xx e as mudanças só da Mali não foram testados num aparelho de verdade aqui.
+
 ## Novidades da 0.5.12
 
 Correções para desenhos faltando em GPUs mais lentas depois de pular a preparação dos shaders, para o caminho de memória que as GPUs Mali usam, e logs melhores para fechamentos com erro.
