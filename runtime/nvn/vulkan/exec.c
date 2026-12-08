@@ -1,7 +1,9 @@
 // Executes recorded NVN command lists with Vulkan (port of renderer.m; same structure, same behaviour).
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_timer.h>
+#ifdef __ANDROID__
 #include <ctype.h>
+#endif
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -2136,6 +2138,7 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
 static uint64_t xcfg_hash(XCfg c) { return hmix(0xcbf29ce484222325ull, &c, sizeof c); }
 #endif
 
+#ifdef __ANDROID__
 // The compiler's constants (cb1: stored after the shader's code, bound as they are - cbuf_info k == 1) never change
 // for a program: its reads at fixed offsets become the values themselves, so the driver's compiler folds what they
 // feed (the same values the buffer would give: the picture can't change). Reads past the stored constants and the
@@ -2166,6 +2169,7 @@ static char *fold_cb1(char *src, const uint8_t *k, size_t kbytes) {
     free(src);
     return out;
 }
+#endif
 static void translate_program(void *arg) {
     Prog *p = arg;
     pthread_mutex_lock(&translate_lock);
@@ -2191,6 +2195,7 @@ static void translate_program(void *arg) {
         atomic_store(&p->state, 2);
         return;
     }
+#ifdef __ANDROID__
     {
         static int fold = -1;
         if (fold < 0) { const char *e = getenv("LARECOMP_VK_FOLD_CB1"); fold = e ? atoi(e) != 0 : old_adreno(); }
@@ -2199,6 +2204,7 @@ static void translate_program(void *arg) {
             if (p->const_bytes[1]) p->fi->msl = fold_cb1(p->fi->msl, (const uint8_t *)(uintptr_t)(p->code[1] + p->cmax[1]), p->const_bytes[1]);
         }
     }
+#endif
 #ifdef __ANDROID__
     {   // LARECOMP_DUMP_FS=<fs hash, as [gpuprof] / [fshash] print it>: that fragment shader's GLSL (and its vertex
         // shader's) to cache/fs_<hash>.glsl, for looking at a slow one
