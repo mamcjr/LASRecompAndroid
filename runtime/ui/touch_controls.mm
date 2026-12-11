@@ -191,7 +191,7 @@ extern float g_perf_rect[4];  // where it was last drawn (pixels)
 static SDL_FingerID overlay_finger;
 static bool overlay_dragging;
 static float overlay_dx, overlay_dy;
-// A double tap on it (two short touches that barely move, within 350 ms) switches full / compact
+// A double tap on it (two short touches that barely move, within 350 ms) switches full > compact > the frame rate alone
 static float overlay_x0, overlay_y0;
 static uint64_t overlay_down_ms, overlay_last_tap_ms;
 
@@ -214,7 +214,7 @@ static bool overlay_drag(const SDL_Event *e, float x, float y) {  // true: the f
         float moved = fabsf(x - overlay_x0) + fabsf(y - overlay_y0), slop = (disp_w < disp_h ? disp_w : disp_h) * 0.03f;
         if (moved < slop && now - overlay_down_ms < 300) {  // a tap
             if (overlay_last_tap_ms && now - overlay_last_tap_ms < 350) {
-                g_settings.overlay_style = g_settings.overlay_style == 1 ? 0 : 1;
+                g_settings.overlay_style = (g_settings.overlay_style + 1) % 3;  // (full > compact > the frame rate alone)
                 overlay_last_tap_ms = 0;
             } else overlay_last_tap_ms = now;
         } else overlay_last_tap_ms = 0;

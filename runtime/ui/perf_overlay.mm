@@ -1,17 +1,30 @@
-// Performance overlay on Android (the in-game menu's Show FPS, ui/menu.mm; on by default there), like the ones Android
-// emulators show: frame rate and frame time with a graph and 48 s charts, CPU clusters with their clock caps and this
-// app's CPU share, the GPU (its maker, a custom driver - TURNIP, PANVK, ... - and its package) with its time a frame,
-// load and clock, memory, temperatures, battery power and Android's thermal state (runtime/platform/android.c
-// plat_device_stats; the battery and thermal state come from the activity, LASRecompActivity.reportDeviceStats).
-// Hidden while the menu is open.
-// Settings (Video > Overlay settings): style, size 40-150 %, opacity 20-100 % and a switch per item
-// (g_settings.overlay_*). A finger drags it anywhere and a double tap switches full / compact (ui/touch_controls.mm).
+// Performance overlay on Android (the in-game menu's Show FPS, ui/menu.mm; on by default there), drawn as in
+// BOTWRecompAndroid and TOTKDroid - Swap2-Native's PerformanceOverlay.java, on the same canvas units (a unit is a dp) -
+// so the ports look the same. A double tap on it switches full > compact > the frame rate alone (ui/touch_controls.mm),
+// a finger drags it anywhere on the screen (g_settings.overlay_pos):
+// - Compact, one line (about 520 x 34; wider with a driver badge): the frame rate (with frame generation, the game's >
+//   the shown), the frame time, the app's RAM, the SoC's and the battery's temperature.
+// - Full (270 x 286): the GPU's maker (or the custom driver's badge) and name, the frame rate and time, charts of the
+//   frame rate, frame time and RAM (96 samples of 500 ms: 48 s), the GPU's time a frame (and its clock where the phone
+//   lets an app read it), the CPU clusters' clock caps, the temperatures and battery level, the phone's free memory and
+//   Android's thermal state.
+// - Frame rate only: the number alone (a Discord ask: "way too many numbers").
+// Settings (Video > Overlay settings): size 40-150 % (100 %: the other ports' 75 %), opacity 20-100 %, the background
+// 0-100 % (0: the text alone, outlined), the frame rate colored against the rate aimed at, and a switch per item
+// (g_settings.overlay_*): in the full view an item switched off reads "--"; on the compact line it's left out and the
+// line is shorter. The readings: runtime/platform/android.c plat_device_stats (the battery and thermal state from the
+// activity, LASRecompActivity.reportDeviceStats), the CPU caps from cpufreq (each cluster's scaling_max_freq), the
+// GPU's time from vulkan/exec.c, frame generation from vulkan/framegen.c. Hidden while the menu is open.
+// The driver's badge (orange): only when a driver the user chose runs, not the system's - TURNIP, PANVK, RADV, ADRENO,
+// MALI... (vulkan/device.c vk_driver_badge).
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "imgui.h"
@@ -19,36 +32,29 @@
 extern "C" {
 #include "platform.h"
 #include "../settings.h"
-uint64_t vk_cum_wait_ns(void);  // vulkan/exec.c
 uint64_t vk_gpu_busy_ns(void);  // vulkan/exec.c: the GPU's time working, all submissions so far
 const char *vk_gpu_desc(void);  // vulkan/device.c: "<device> - <driver>"
-const char *vk_driver_package(void);  // vulkan/android_driver.c: the custom driver's package, "" the system's
 const char *vk_driver_badge(const char **full);  // vulkan/device.c: a custom driver's badge (TURNIP...), "" the system's
 bool fg_enabled(void);  // vulkan/framegen.c: frame generation on
 uint64_t fg_generated_frames(void);  // its in-between frames so far
+bool vk_pace_holds_30(void);  // vulkan/exec.c: Auto holds 30 fps
 }
 
-#define FT_N 120  // frame times in the graph
-
-static ImVec4 grade(float v, float good, float ok) {  // green / yellow / red
-    return v >= good ? ImVec4(0.45f, 0.95f, 0.45f, 1) : v >= ok ? ImVec4(1.0f, 0.85f, 0.3f, 1) : ImVec4(1.0f, 0.4f, 0.35f, 1);
-}
+extern ImFont *g_overlay_font;  // ui/menu.mm: Android's Roboto (Swap2-Native's draws with Android's sans-serif)
+extern float g_screen_dp;       // ui/menu.mm: the screen's px a dp, and its height in pixels
+extern int g_screen_h_px;
 
 // Where it was last drawn (pixels: x, y, w, h): ui/touch_controls.mm drags it with a finger (g_settings.overlay_pos)
 float g_perf_rect[4];
 
-static void place(ImVec2 display, float scale) {  // its saved place, kept on the screen at its last size
-    ImVec2 p(16 * scale, 16 * scale);
+static void place(ImVec2 display, ImVec2 size) {  // its saved place, kept on the screen
+    ImVec2 p(display.x - size.x - 16, 16);  // (the other ports': the top right)
     if (g_settings.overlay_pos[0] >= 0 && g_settings.overlay_pos[1] >= 0)
         p = ImVec2(g_settings.overlay_pos[0] * display.x, g_settings.overlay_pos[1] * display.y);
-    p.x = fminf(fmaxf(p.x, 0), fmaxf(display.x - g_perf_rect[2], 0));
-    p.y = fminf(fmaxf(p.y, 0), fmaxf(display.y - g_perf_rect[3], 0));
+    p.x = fminf(fmaxf(p.x, 0), fmaxf(display.x - size.x, 0));
+    p.y = fminf(fmaxf(p.y, 0), fmaxf(display.y - size.y, 0));
     ImGui::SetNextWindowPos(p);
-}
-
-static void record(void) {
-    ImVec2 p = ImGui::GetWindowPos(), z = ImGui::GetWindowSize();
-    g_perf_rect[0] = p.x, g_perf_rect[1] = p.y, g_perf_rect[2] = z.x, g_perf_rect[3] = z.y;
+    ImGui::SetNextWindowSize(size);
 }
 
 static long read_long(const char *path) {
@@ -164,270 +170,262 @@ static void gpu_load_clock(int *pct, int *mhz) {
     if (*pct > 100) *pct = -1;
 }
 
-// A label on a colored pill (the GPU's maker, the custom driver), then on the same line
-static void badge(const char *s, ImU32 fill) {
-    ImVec2 p = ImGui::GetCursorScreenPos(), z = ImGui::CalcTextSize(s);
-    float pad = ImGui::GetFontSize() * 0.25f;
-    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + z.x + 2 * pad, p.y + z.y), fill, pad);
-    ImGui::SetCursorScreenPos(ImVec2(p.x + pad, p.y));
-    ImGui::TextColored(ImVec4(1, 1, 1, 1), "%s", s);
-    ImGui::SameLine(0, 2 * pad);
+// Drawing on Swap2's canvas: o its top left, u pixels a unit; text at a baseline, as Android's drawText
+static ImDrawList *dl;
+static ImFont *font;
+static ImVec2 o;
+static float u;
+static float bg = 1;    // the background's opacity (g_settings.overlay_bg): the panels' rects (bg_rect)
+static bool outline;    // a thin background: the text outlined in black, to read over the game
+static ImU32 argb(uint32_t c) { return IM_COL32((c >> 16) & 255, (c >> 8) & 255, c & 255, c >> 24); }
+static void rect(float x0, float y0, float x1, float y1, float r, uint32_t c) {
+    dl->AddRectFilled(ImVec2(o.x + x0 * u, o.y + y0 * u), ImVec2(o.x + x1 * u, o.y + y1 * u), argb(c), r * u);
 }
-
-static const char *brand(const char *gpu, ImU32 *fill) {  // the GPU's maker, from its name
-    static const struct { const char *in, *name; ImU32 fill; } b[] = {
-        {"Adreno", "ADRENO", IM_COL32(196, 38, 46, 235)},   {"Mali", "MALI", IM_COL32(0, 132, 176, 235)},
-        {"Immortalis", "MALI", IM_COL32(0, 132, 176, 235)}, {"Xclipse", "XCLIPSE", IM_COL32(40, 90, 200, 235)},
-        {"PowerVR", "POWERVR", IM_COL32(110, 60, 160, 235)},
-    };
-    for (const auto &e : b)
-        if (strstr(gpu, e.in)) { *fill = e.fill; return e.name; }
-    return NULL;
+static void bg_rect(float x0, float y0, float x1, float y1, float r, uint32_t c) {  // (none at 0 %)
+    uint32_t a = (uint32_t)lroundf((c >> 24) * bg);
+    if (a) rect(x0, y0, x1, y1, r, (a << 24) | (c & 0xFFFFFF));
 }
-
-// An orange dot (the phone holds the CPU back), then on the same line
-static void throttle_dot(void) {
-    float h = ImGui::GetTextLineHeight(), r = h * 0.22f;
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + h * 0.5f, p.y + h * 0.5f), r, IM_COL32(255, 140, 50, 255));
-    ImGui::Dummy(ImVec2(h, h));
-    ImGui::SameLine(0, 0);
+static float text_w(const char *s, float size) { return font->CalcTextSizeA(size * u, FLT_MAX, 0, s).x / u; }
+static void text(const char *s, float x, float y, float size, uint32_t c) {
+    float px = size * u;
+    ImVec2 at(o.x + x * u, o.y + y * u - font->Ascent * px / font->FontSize);
+    if (outline) {
+        float d = fmaxf(1.0f, px * 0.07f);
+        static const float k[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-0.7f, -0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {0.7f, 0.7f}};
+        for (const auto &e : k) dl->AddText(font, px, ImVec2(at.x + e[0] * d, at.y + e[1] * d), IM_COL32(0, 0, 0, 200), s);
+    }
+    dl->AddText(font, px, at, argb(c), s);
+}
+// Color the frame rate (g_settings.overlay_fps_color): green at 95 % or more of the rate aimed at - Frame rate 60 or
+// 30 (fps_mode_now: 30 while the phone overheats), Auto 30 while it holds 30, else 60 - yellow at 80 % or more, red
+// below; off: plain
+static uint32_t fps_color(float fps, uint32_t plain) {
+    if (!g_settings.overlay_fps_color || !isfinite(fps)) return plain;
+    int mode = fps_mode_now();
+    float t = mode == 1 || (mode == 0 && vk_pace_holds_30()) ? 30.0f : 60.0f;
+    return fps >= t * 0.95f ? 0xFF5BE37D : fps >= t * 0.8f ? 0xFFFFD25A : 0xFFFF6B6B;
+}
+static void badge(const char *label, float x, float y, float w, uint32_t fill, uint32_t c) {
+    rect(x, y, x + w, y + 20, 5, fill);
+    text(label, x + 6, y + 14, 10, c);
+}
+static const char *number(char *b, float n) {  // one decimal, "--" when unknown
+    if (isfinite(n)) snprintf(b, 16, "%.1f", n);
+    else strcpy(b, "--");
+    return b;
 }
 
 #define HN 96  // chart samples (every 500 ms: 48 s)
-static float hist[3][HN];  // frame rate, frame time, the app's RAM
+static float hist[3][HN];
 static int hcount, hnext;
-static void chart(int metric, const char *label, ImVec4 color, float w, float h) {
-    float v[HN];
-    int n = 0;
+static void chart(int metric, float y, uint32_t color, const char *label) {
+    bg_rect(12, y, 258, y + 34, 4, 0xFF1B293D);
     float mx = 1;
-    for (int i = 0; i < hcount; i++) {
-        v[n] = hist[metric][(hnext - hcount + i + HN) % HN];
-        if (!isfinite(v[n])) v[n] = 0;
-        mx = fmaxf(mx, v[n]);
-        n++;
+    for (int i = 0; i < hcount; i++)
+        if (isfinite(hist[metric][i])) mx = fmaxf(mx, hist[metric][i]);
+    ImVec2 pts[HN];
+    int n = 0;
+    for (int i = 0; i <= hcount; i++) {
+        float v = i < hcount ? hist[metric][(hnext - hcount + i + HN) % HN] : NAN;
+        if (isfinite(v)) {
+            pts[n++] = ImVec2(o.x + (14 + 242 * i / 95.0f) * u, o.y + (y + 32 - 28 * v / mx) * u);
+        } else {
+            if (n > 1) dl->AddPolyline(pts, n, argb(color), 0, 1.3f * u);
+            n = 0;
+        }
     }
-    ImGui::PushStyleColor(ImGuiCol_PlotLines, color);
-    ImGui::PlotLines("##chart", v, n, 0, label, 0.0f, mx * 1.1f, ImVec2(w, h));
-    ImGui::PopStyleColor();
+    text(label, 17, y + 11, 8, 0xFFAFC0D6);
 }
 
 void perf_overlay_draw(ImVec2 display, float scale) {
-    // frame times: this runs once per presented frame
-    static float ft[FT_N];
-    static int nft, head;
-    static uint64_t last_ns;
-    uint64_t now = SDL_GetTicksNS();
-    if (last_ns) {
-        ft[head] = (float)((now - last_ns) / 1e6);
-        head = (head + 1) % FT_N;
-        if (nft < FT_N) nft++;
-    }
-    last_ns = now;
-
-    // the rest twice a second
-    // (fps: the game's own frames - this runs once per real frame; fps_fg: with frame generation's in-between ones)
-    static uint64_t next_ns, t0, wait0, gen0, busy0, last_sample;
+    // the readings, twice a second (Swap2's samples). This runs once a game frame: frame generation's in-between
+    // frames are counted by framegen.c
+    static uint64_t next_ns, t0, gen0, busy0, last_sample;
     static int frames;
-    static float fps, fps_fg, avg_ms, max_ms, wait_pct, gpu_ms = NAN;
+    static float shown = NAN, game_fps = NAN, gpu_ms = NAN;
     static int gpu_pct = -1, gpu_mhz = -1;
-    static bool capped;
+    static bool fg;
     static PlatDeviceStats ds;
+    uint64_t now = SDL_GetTicksNS();
     int items = g_settings.overlay_items;
     frames++;
     if (now >= next_ns) {
-        uint64_t w = vk_cum_wait_ns(), gen = fg_generated_frames(), busy = vk_gpu_busy_ns();
+        uint64_t gen = fg_generated_frames(), busy = vk_gpu_busy_ns();
         if (t0) {
             double dt = (now - t0) / 1e9;
-            fps = (float)(frames / dt);
-            fps_fg = (float)((frames + (gen - gen0)) / dt);
-            wait_pct = (float)((w - wait0) / 1e9 / dt * 100.0);
-            if (wait_pct > 100) wait_pct = 100;
+            game_fps = (float)(frames / dt);
+            shown = (float)((frames + (gen - gen0)) / dt);
             gpu_ms = frames ? (float)((busy - busy0) / 1e6 / frames) : NAN;  // (the GPU's time a game frame)
         }
-        wait0 = w, gen0 = gen, busy0 = busy;
-        frames = 0;
-        t0 = now;
+        gen0 = gen, busy0 = busy, frames = 0, t0 = now;
         next_ns = now + 500000000ull;
-        float s = 0, mx = 0;
-        for (int i = 0; i < nft; i++) { s += ft[i]; if (ft[i] > mx) mx = ft[i]; }
-        avg_ms = nft ? s / nft : 0;
-        max_ms = mx;
         plat_device_stats(&ds);
-        capped = read_caps();
+        read_caps();
         if (items & OVERLAY_GPU) gpu_load_clock(&gpu_pct, &gpu_mhz);
+        fg = fg_enabled();
         if (last_sample && now - last_sample > 2000000000ull) hcount = hnext = 0;  // (hidden a while: a new history)
         last_sample = now;
-        hist[0][hnext] = fps;
-        hist[1][hnext] = fps > 0 ? 1000.0f / fps : NAN;
-        hist[2][hnext] = (float)ds.rss_mb;
+        hist[0][hnext] = items & OVERLAY_FPS ? game_fps : NAN;
+        hist[1][hnext] = items & OVERLAY_FPS && game_fps > 0 ? 1000.0f / game_fps : NAN;
+        hist[2][hnext] = items & OVERLAY_MEMORY ? (float)ds.rss_mb : NAN;
         hnext = (hnext + 1) % HN;
         if (hcount < HN) hcount++;
     }
 
-    int sc = g_settings.overlay_scale, op = g_settings.overlay_opacity;
-    float k = (sc >= 40 && sc <= 150 ? sc : 100) / 100.0f;  // (its size)
-    bool fg = fg_enabled();
-    long total = mem_total_mb();
-    bool mem_low = total > 0 && ds.avail_mb > 0 && ds.avail_mb < total / 10;  // (under a tenth of the RAM free)
-    place(display, scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, (op >= 20 && op <= 100 ? op : 100) / 100.0f);
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    if (g_settings.overlay_style == 1) {  // compact: one line - FPS, FPS+FG, frame time, the app's RAM, temperatures
-        ImGui::Begin("##perf", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
-                                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::SetWindowFontScale(0.62f * k);
-        ImGui::TextColored(grade(fps, 55, 28), "FPS %.0f", fps);
-        if (fg) {  // (generating: about twice the real rate; paused: the same)
-            ImGui::SameLine();
-            ImGui::TextColored(fps_fg > fps * 1.3f ? ImVec4(0.45f, 0.95f, 0.45f, 1) : ImVec4(0.62f, 0.64f, 0.58f, 1),
-                               "  FPS+FG %.0f", fps_fg);
+    // what is shown (an item switched off reads "--")
+    float fps = NAN, presented = NAN, ms = NAN, gms = NAN, soc = NAN, bat = NAN;
+    int level = -1, thermal = -1, mhz = -1;
+    long rss = -1, total = 0, avail = 0;
+    char cpu[64] = "--";
+    if (items & OVERLAY_FPS || g_settings.overlay_style == 2) {  // (the frame rate alone: whatever the switches say)
+        fps = game_fps, presented = fg ? shown : game_fps;
+        ms = fps > 0 ? 1000.0f / fps : NAN;
+    }
+    if (items & OVERLAY_GPU) gms = gpu_ms, mhz = gpu_mhz;
+    if (items & OVERLAY_MEMORY) rss = ds.rss_mb, total = mem_total_mb(), avail = ds.avail_mb;
+    if (items & OVERLAY_BATTERY) {
+        soc = ds.soc_temp_c > 0 ? ds.soc_temp_c : NAN, bat = ds.batt_temp_c > 0 ? ds.batt_temp_c : NAN;
+        level = ds.batt_pct >= 0 ? (int)lroundf(ds.batt_pct) : -1;
+    }
+    if (items & OVERLAY_THERMAL) thermal = ds.thermal;
+    if (items & OVERLAY_CPU) {
+        int n = 0;
+        for (int i = 0; i < ncl; i++)
+            if (cl[i].cap_khz > 0) n += snprintf(cpu + n, sizeof cpu - n, "%s%ld", n ? " / " : "", cl[i].cap_khz / 1000);
+        if (n) snprintf(cpu + n, sizeof cpu - n, " MHz");
+    }
+
+    // the GPU: its name, maker and driver (one the user chose, not the system's, is marked: it changes what runs)
+    static char gpu[96];
+    static const char *brand = "GPU", *drv = "", *drv_full = "";
+    if (!gpu[0]) {
+        const char *d = vk_gpu_desc();
+        const char *sep = strstr(d, " - ");
+        if (d[0]) {
+            snprintf(gpu, sizeof gpu, "%.*s", sep ? (int)(sep - d) : (int)strlen(d), d);
+            drv = vk_driver_badge(&drv_full);
+            char low[96];
+            for (int i = 0; i < (int)sizeof low; i++) low[i] = (char)tolower((unsigned char)gpu[i]);
+            brand = strstr(low, "adreno") ? "QUALCOMM" : strstr(low, "mali") || strstr(low, "immortalis") ? "ARM"
+                    : strstr(low, "powervr") ? "IMAGINATION" : strstr(low, "xclipse") ? "SAMSUNG" : "GPU";
         }
-        ImGui::SameLine();
-        ImGui::TextDisabled("  %.1f ms", fps > 0 ? 1000.0f / fps : 0.0f);
-        ImGui::SameLine();
-        if (mem_low) ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1), "  RAM %u MB", ds.rss_mb);
-        else ImGui::Text("  RAM %u MB", ds.rss_mb);
-        if (ds.soc_temp_c > 0) {
-            ImGui::SameLine();
-            ImGui::TextColored(grade(100 - ds.soc_temp_c, 35, 20), "  SoC %.0f\xc2\xb0" "C", ds.soc_temp_c);
-        }
-        if (ds.batt_temp_c > 0) {
-            ImGui::SameLine();
-            ImGui::TextColored(grade(100 - ds.batt_temp_c, 60, 55), "  Bat %.0f\xc2\xb0" "C", ds.batt_temp_c);
-        }
-        if (capped) {  // (the phone holds the CPU back)
-            ImGui::SameLine();
-            throttle_dot();
-        }
-        record();
-        ImGui::End();
-        ImGui::PopStyleVar();
+    }
+
+    bool detail = g_settings.overlay_style == 0, only_fps = g_settings.overlay_style == 2;
+    bg = (g_settings.overlay_bg >= 0 && g_settings.overlay_bg <= 100 ? g_settings.overlay_bg : 100) / 100.0f;
+    outline = bg < 0.35f;
+    // (its 100 %: the other ports' 75 %, Swap2's size - the size setting here always started at 100)
+    float size = (g_settings.overlay_scale >= 40 && g_settings.overlay_scale <= 150 ? g_settings.overlay_scale : 100) / 100.0f * 0.75f;
+    float alpha = (g_settings.overlay_opacity >= 20 && g_settings.overlay_opacity <= 100 ? g_settings.overlay_opacity : 100) / 100.0f;
+    char a[16], b[16], s[160], f[48];
+    if (isfinite(presented) && presented > fps + 1) snprintf(f, sizeof f, "%s > %s FPS", number(a, fps), number(b, presented));
+    else snprintf(f, sizeof f, "%s FPS", number(a, fps));
+    char ram[24];
+    if (rss < 0) strcpy(ram, "--");
+    else snprintf(ram, sizeof ram, "%ld MB", rss);
+
+    font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
+    uint32_t fcol = fps_color(fps, 0xFF6DE6EF);
+    // compact: Swap2's items, each as wide as its widest reading (so the panel keeps its size) and a gap apart; the
+    // ones switched off left out
+    static const float CGAP = 14;
+    char cs[5][48];
+    float cw[5], csz[5] = {15, 13, 13, 13, 13};
+    const uint32_t ccol[5] = {fcol, 0xFFFFFFFF, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477};
+    const int cbit[5] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY};
+    const char *widest[5] = {fg ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "RAM 8888 MB", "SoC 88.8\xc2\xb0", "BAT 88.8\xc2\xb0"};
+    snprintf(cs[0], sizeof cs[0], "%s", f);
+    snprintf(cs[1], sizeof cs[1], "%s ms", number(a, ms));
+    snprintf(cs[2], sizeof cs[2], "RAM %s", ram);
+    snprintf(cs[3], sizeof cs[3], "SoC %s\xc2\xb0", number(a, soc));
+    snprintf(cs[4], sizeof cs[4], "BAT %s\xc2\xb0", number(a, bat));
+    float cx = 12;
+    int shown_items = 0;
+    for (int i = 0; i < 5; i++) {
+        cw[i] = 0;
+        if (!(items & cbit[i])) continue;
+        cw[i] = fmaxf(text_w(cs[i], csz[i]), text_w(widest[i], csz[i]));
+        cx += cw[i] + CGAP;
+        shown_items++;
+    }
+    // the driver's badge: TURNIP's 66 (82 in the full view), wider for a longer name; not by the frame rate alone
+    bool custom = drv[0] && !only_fps;
+    float bw = custom ? fmaxf(66, text_w(drv, 10) + 12) : 0;
+    if (!detail && !only_fps && !shown_items && !custom) {  // (the compact line with nothing on it)
+        g_perf_rect[2] = g_perf_rect[3] = 0;
         return;
     }
-    ImGui::Begin("##perf", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+    // the frame rate alone: as wide as its widest reading, the panel's left bar off
+    static const float FSZ = 17;
+    float fw = fmaxf(text_w(f, FSZ), text_w(widest[0], FSZ));
+    float W = detail ? 270 : only_fps ? fw + 20 : cx - CGAP + 12 + (custom ? bw + CGAP - 4 : 0), H = detail ? 286 : only_fps ? 30 : 34;
+    // a unit is a dp, as Swap2's (this draws at the swapchain's size, the screen's scaled by display.y / its height)
+    u = (g_screen_dp > 0 ? g_screen_dp : 2.75f) * size * (g_screen_h_px > 0 ? display.y / g_screen_h_px : scale);
+    u = fminf(u, fminf(display.x / W, display.y / H));
+    place(display, ImVec2(W * u, H * u));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+    ImGui::Begin("##perf", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs |
                                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::SetWindowFontScale(0.62f * k);
-    float gw = 260 * scale * k;  // (graph width; the charts tall enough for their label)
-    float ch = fmaxf(26 * scale * k, ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().FramePadding.y + 2);
+    dl = ImGui::GetWindowDrawList();
+    o = ImGui::GetWindowPos();
+    g_perf_rect[0] = o.x, g_perf_rect[1] = o.y, g_perf_rect[2] = W * u, g_perf_rect[3] = H * u;
 
-    if (items & OVERLAY_GPU) {  // the GPU's maker, the custom driver (TURNIP, PANVK, RADV...), the driver package
-        const char *gpu = vk_gpu_desc(), *pkg = vk_driver_package(), *drv = vk_driver_badge(NULL);
-        ImU32 fill;
-        if (const char *b = brand(gpu, &fill)) badge(b, fill);
-        if (*drv) badge(drv, IM_COL32(214, 92, 26, 235));  // (not with the system driver)
-        ImGui::TextDisabled("%s", pkg && *pkg ? pkg : "system driver");
-    }
-    if (items & OVERLAY_FPS) {
-        ImGui::TextColored(grade(fps, 55, 28), "%.0f FPS", fps);
-        ImGui::SameLine();
-        ImGui::TextDisabled("%.1f ms", fps > 0 ? 1000.0f / fps : 0.0f);
-        if (fg) {  // (frame generation: the rate on the screen with its in-between frames - the same as FPS while paused)
-            ImGui::SameLine();
-            ImGui::TextColored(fps_fg > fps * 1.3f ? ImVec4(0.45f, 0.95f, 0.45f, 1) : ImVec4(0.62f, 0.64f, 0.58f, 1),
-                               "  FPS+FG %.0f", fps_fg);
+    bg_rect(0, 0, W, H, only_fps ? 8 : 10, 0xE6101829);
+    if (!only_fps) bg_rect(0, 8, 3, H - 8, 2, 0xFF50DBEB);
+    if (only_fps) {
+        text(f, 10, 21, FSZ, fcol);
+    } else if (!detail) {
+        float x = 12;
+        for (int i = 0; i < 5; i++) {
+            if (!(items & cbit[i])) continue;
+            text(cs[i], x, 23, csz[i], ccol[i]);
+            x += cw[i] + CGAP;
         }
-        float graph[FT_N];  // (oldest first)
-        for (int i = 0; i < nft; i++) graph[i] = ft[(head - nft + i + FT_N) % FT_N];
-        ImGui::PushStyleColor(ImGuiCol_PlotLines, grade(fps, 55, 28));
-        ImGui::PlotLines("##ft", graph, nft, 0, NULL, 0.0f, 100.0f, ImVec2(gw, 44 * scale * k));
-        ImGui::PopStyleColor();
-        ImGui::TextDisabled("frame avg %.1f ms  max %.0f ms", avg_ms, max_ms);
-        ImGui::PushID("fps");
-        chart(0, "FPS 48 s", ImVec4(0.45f, 0.95f, 0.45f, 1), gw, ch);
-        ImGui::PopID();
-        ImGui::PushID("ms");
-        chart(1, "ms 48 s", ImVec4(1.0f, 0.85f, 0.3f, 1), gw, ch);
-        ImGui::PopID();
-    }
-
-    if (items & OVERLAY_CPU) {
-        char cpu[96] = "";
-        for (int i = 0, n = 0; i < ds.ncluster && n < (int)sizeof cpu - 8; i++)
-            n += snprintf(cpu + n, sizeof cpu - n, "%s%u", i ? " / " : "", ds.cluster_mhz[i]);
-        ImGui::Text("CPU %s MHz", cpu);
-        ImGui::SameLine();
-        ImGui::TextDisabled("app %.0f%%", ds.cpu_pct);
-        if (ncl > 0) {  // each cluster's cap against its highest; orange: held back
-            char caps[128] = "";
-            for (int i = 0, n = 0; i < ncl && n < (int)sizeof caps - 16; i++)
-                n += cl[i].cap_khz > 0 ? snprintf(caps + n, sizeof caps - n, "%s%.1f", i ? " / " : "", cl[i].cap_khz / 1e6)
-                                       : snprintf(caps + n, sizeof caps - n, "%s?", i ? " / " : "");
-            ImGui::TextDisabled("   ");
-            ImGui::SameLine(0, 0);
-            if (capped) {
-                throttle_dot();
-                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.2f, 1), "caps %s GHz", caps);
-            } else ImGui::TextDisabled("caps %s GHz", caps);
-        }
-
-        PlatAdpfStats adpf;
-        plat_adpf_stats(&adpf);
-        if (adpf.state > 0) {
-            ImGui::TextColored(grade(adpf.target_ms - adpf.work_ms, 3.0f, 0.0f), "ADPF on (%d thr%s)",
-                               adpf.threads, adpf.sessions > 1 ? ", split" : "");
-            if (adpf.errors > 0) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1), "err %d (%d)", adpf.errors, adpf.last_error);
-            }
-            ImGui::SameLine();
-            ImGui::TextDisabled("tgt %.1f ms", adpf.target_ms);
-            if (adpf.render_ms > 0) {
-                ImGui::TextDisabled("    game %.1f ms (cpu %d)  render %.1f ms (cpu %d)",
-                                    adpf.game_ms, adpf.game_cpu, adpf.render_ms, adpf.render_cpu);
-            } else {
-                ImGui::TextDisabled("    game %.1f ms (cpu %d)", adpf.game_ms, adpf.game_cpu);
-            }
-        } else if (adpf.state == 0) {
-            ImGui::TextDisabled("ADPF: init...");
+        if (custom) badge(drv, x - 4, 7, bw, 0xFF4A2A12, 0xFFFF9F43);
+    } else {
+        // (the maker's name in a badge, not a recreation of its logo)
+        if (custom) {
+            float w = fminf(fmaxf(82, bw), 150);  // (right-aligned at 260, as TURNIP's)
+            badge(drv, 260 - w, 9, w, 0xFF4A2A12, 0xFFFF9F43);
         } else {
-            ImGui::TextDisabled("ADPF: %s", adpf.state == -2 ? "disabled" : "unavailable");
+            bg_rect(178, 9, 260, 29, 5, 0xFF203A50);
+            text(brand, 184, 23, 10, 0xFF6DE6EF);
         }
+        text("LAS / MONITOR", 12, 23, 10, 0xFF92A5BC);
+        char title[96];
+        snprintf(title, sizeof title, "%s", gpu[0] ? gpu : "GPU");
+        for (int n = (int)strlen(title); n > 1 && text_w(title, 12) > 245;) title[--n] = 0;
+        text(title, 12, 47, 12, 0xFFFFFFFF);
+        text(f, 12, 72, 19, fcol);
+        snprintf(s, sizeof s, "%s ms", number(a, ms));
+        text(s, 175, 72, 15, 0xFFFFFFFF);
+        chart(0, 82, 0xFF50DBEB, "FPS");
+        chart(1, 123, 0xFFFFCE78, "ms");
+        chart(2, 164, 0xFFA699FF, "RAM MB");
+        char clk[16] = "";
+        if (mhz > 0) snprintf(clk, sizeof clk, " %d MHz", mhz);  // (where the phone lets an app read it)
+        snprintf(s, sizeof s, "GPU %s ms%s  |  RAM %s", number(a, gms), clk, ram);
+        text(s, 12, 212, 11, 0xFFE3EAF5);
+        snprintf(s, sizeof s, "CPU cap %s%s%s", cpu, custom ? "  |  " : "", custom ? drv_full : "");
+        text(s, 12, 229, 10, custom ? 0xFFFF9F43 : 0xFFE3EAF5);
+        char lv[8];
+        if (level < 0) strcpy(lv, "--");
+        else snprintf(lv, sizeof lv, "%d%%", level);
+        snprintf(s, sizeof s, "SoC %s\xc2\xb0  BAT %s\xc2\xb0  %s", number(a, soc), number(b, bat), lv);
+        text(s, 12, 246, 11, 0xFFFFD477);
+        char fr[32], th[8];
+        if (total <= 0) strcpy(fr, "--");
+        else snprintf(fr, sizeof fr, "%.1f / %.1f GB", avail / 1024.0f, total / 1024.0f);
+        if (thermal < 0) strcpy(th, "--");
+        else snprintf(th, sizeof th, "%d", thermal);
+        snprintf(s, sizeof s, "Free RAM %s  T:%s", fr, th);
+        text(s, 12, 263, 10, 0xFFE3EAF5);
+        text("500 ms samples \xc2\xb7 48 s history", 12, 279, 9, 0xFF92A5BC);
     }
-    if (items & OVERLAY_GPU) {
-        ImGui::Text("GPU %s", vk_gpu_desc());
-        if (isfinite(gpu_ms))  // (green: well inside the frame's time)
-            ImGui::TextColored(grade(fps > 0 ? 1000.0f / fps - gpu_ms : 0, 3.0f, 0.0f), "    %.1f ms a frame", gpu_ms);
-        else ImGui::TextDisabled("    -- ms a frame");
-        if (gpu_pct >= 0) { ImGui::SameLine(); ImGui::TextDisabled("load %d%%", gpu_pct); }
-        if (gpu_mhz > 0) { ImGui::SameLine(); ImGui::TextDisabled("%d MHz", gpu_mhz); }
-        ImGui::TextColored(grade(100 - wait_pct, 50, 20), "    waiting on the GPU %.0f%%", wait_pct);
-    }
-    if (items & OVERLAY_MEMORY) {
-        ImGui::Text("RAM app %u MB", ds.rss_mb);
-        ImGui::SameLine();
-        if (total > 0 && ds.avail_mb > 0) {  // the phone's: used / total, red when little is left
-            if (mem_low) ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.35f, 1), "phone %ld / %ld MB  low", total - (long)ds.avail_mb, total);
-            else ImGui::TextDisabled("phone %ld / %ld MB", total - (long)ds.avail_mb, total);
-        } else ImGui::TextDisabled("free %u MB", ds.avail_mb);
-        ImGui::PushID("ram");
-        chart(2, "RAM 48 s", ImVec4(0.45f, 0.75f, 1.0f, 1), gw, ch);
-        ImGui::PopID();
-    }
-
-    if (items & OVERLAY_BATTERY) {
-        if (ds.soc_temp_c > 0) {
-            ImGui::TextColored(grade(100 - ds.soc_temp_c, 35, 20), "SoC %.0f\xc2\xb0" "C", ds.soc_temp_c);
-            ImGui::SameLine();
-        }
-        if (ds.batt_temp_c > 0) ImGui::TextColored(grade(100 - ds.batt_temp_c, 60, 55), "Battery %.0f\xc2\xb0" "C", ds.batt_temp_c);
-        else ImGui::NewLine();
-        if (ds.batt_pct >= 0) {
-            if (ds.watts > 0) { ImGui::Text("Power %.1f W", ds.watts); ImGui::SameLine(); }
-            ImGui::TextDisabled("battery %.0f%%", ds.batt_pct);
-        }
-    }
-    static const char *const thermal[] = {"normal", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
-    if ((items & OVERLAY_THERMAL) && ds.thermal >= 0 && ds.thermal <= 6) {
-        ImGui::TextColored(grade((float)(6 - ds.thermal), 6, 4), "Thermal: %s", thermal[ds.thermal]);
-        if (ds.headroom > 0) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(headroom %.2f)", ds.headroom);
-        }
-    }
-    if (!items) ImGui::TextColored(grade(fps, 55, 28), "%.0f FPS", fps);  // (every item off: the frame rate still)
-    record();
+    ImGui::Dummy(ImVec2(W * u, H * u));
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
 }
 #endif
