@@ -42,6 +42,17 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
 
 > **Pix (Brazil only — random key):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## New in 0.5.14
+
+A new performance overlay, the same as in my other ports, and three more Adreno 5xx optimizations by ES-Six.
+
+[Download the v0.5.14 preview APK](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.14).
+
+- **Performance overlay**: the look of my other ports (full, compact and a new frame-rate-only style; a double tap switches between them), an orange badge for a driver you chose, a background from 0 to 100 % (outlined text when it's thin) and a frame rate colored green, yellow or red against the rate you chose.
+- **Adreno 5xx** (by ES-Six, #33, #39, #42): merged clear passes, compiler constants folded into the shaders and the GPU's own half-to-float conversion in the shadow maps, about 0.5 to 1 ms a frame each on the Adreno 540. Not tested here.
+
+Validation: on the POCO F7 Ultra, the three overlay styles, the background, the colored frame rate and the Turnip badge in game. The Adreno 5xx changes were measured by the contributor on a OnePlus 5.
+
 ## New in 0.5.13
 
 A new home screen and settings layout, first support for Adreno 5xx GPUs, a Mali lighting fix, and many improvements from my other ports.

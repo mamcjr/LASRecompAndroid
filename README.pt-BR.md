@@ -42,6 +42,17 @@ A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de 
 
 > **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## Novidades da 0.5.14
+
+Um overlay de desempenho novo, igual ao dos meus outros ports, e mais três otimizações para o Adreno 5xx do ES-Six.
+
+[Baixe o APK de preview v0.5.14](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.14).
+
+- **Overlay de desempenho**: o visual dos meus outros ports (completo, resumido e um novo estilo só com o FPS; um toque duplo alterna entre eles), um selo laranja para o driver escolhido por você, fundo de 0 a 100% (texto com contorno quando ele é fraco) e o FPS colorido de verde, amarelo ou vermelho conforme o FPS escolhido.
+- **Adreno 5xx** (do ES-Six, #33, #39, #42): passadas de limpeza juntadas, constantes do compilador embutidas nos shaders e a conversão de meia precisão da própria GPU nos mapas de sombra, cerca de 0,5 a 1 ms por quadro cada no Adreno 540. Não testado aqui.
+
+Validação: no POCO F7 Ultra, os três estilos do overlay, o fundo, o FPS colorido e o selo do Turnip dentro do jogo. As mudanças do Adreno 5xx foram medidas pelo contribuidor num OnePlus 5.
+
 ## Novidades da 0.5.13
 
 Uma tela inicial e configurações com layout novo, o primeiro suporte às GPUs Adreno 5xx, uma correção de iluminação na Mali e várias melhorias dos meus outros ports.
