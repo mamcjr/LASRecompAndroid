@@ -39,6 +39,8 @@ Settings g_settings = {
     .overlay_pos = {-1, -1},
     .overlay_scale = 100,
     .overlay_opacity = 100,
+    .overlay_bg = 100,
+    .overlay_fps_color = true,  // (the frame rate was always colored)
     .overlay_items = OVERLAY_ALL,
     .rumble = true,
     .rumble_strength = 100,
@@ -194,7 +196,9 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_gen_120")) g_settings.frame_gen_120 = atoi(val) != 0;
         else if (!strcmp(key, "native_code")) g_settings.native_code = atoi(val) != 0;
         else if (!strcmp(key, "files_in_place")) g_settings.files_in_place = atoi(val) != 0;
-        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact");
+        else if (!strcmp(key, "overlay")) g_settings.overlay_style = !strcmp(val, "compact") ? 1 : !strcmp(val, "fps") ? 2 : 0;
+        else if (!strcmp(key, "overlay_bg")) g_settings.overlay_bg = atoi(val);
+        else if (!strcmp(key, "overlay_fps_color")) g_settings.overlay_fps_color = atoi(val) != 0;
         else if (!strcmp(key, "overlay_pos")) sscanf(val, "%f,%f", &g_settings.overlay_pos[0], &g_settings.overlay_pos[1]);
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
@@ -314,7 +318,8 @@ void settings_save(void) {
     fprintf(f, "frame_gen_120 = %d\n", g_settings.frame_gen_120);
     fprintf(f, "native_code = %d\n", g_settings.native_code);
     fprintf(f, "files_in_place = %d\n", g_settings.files_in_place);
-    fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : "full");
+    fprintf(f, "overlay = %s\n", g_settings.overlay_style == 1 ? "compact" : g_settings.overlay_style == 2 ? "fps" : "full");
+    fprintf(f, "overlay_bg = %d\noverlay_fps_color = %d\n", g_settings.overlay_bg, g_settings.overlay_fps_color ? 1 : 0);
     fprintf(f, "overlay_pos = %.4f,%.4f\n", g_settings.overlay_pos[0], g_settings.overlay_pos[1]);
     fprintf(f, "overlay_scale = %d\noverlay_opacity = %d\noverlay_items = %d\n", g_settings.overlay_scale,
             g_settings.overlay_opacity, g_settings.overlay_items);

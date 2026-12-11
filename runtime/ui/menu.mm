@@ -507,21 +507,30 @@ static void tab_display(void) {
         static bool overlay_open;
         opt_indent(1);
         if (opt_action("Overlay settings", overlay_open ? tr("Hide") : tr("Show"),
-                       "The overlay's style, size and opacity, and what the full style shows. Double-tap the overlay "
-                       "to switch full / compact; drag it to move it."))
+                       "The overlay's style, size, opacity and background, and what it shows. Double-tap the overlay "
+                       "to switch full / compact / frame rate only; drag it to move it."))
             overlay_open = !overlay_open;
         if (overlay_open) {
-            static const char *styles[] = {"Full", "Compact"};
-            opt_choice("Overlay style", &g_settings.overlay_style, styles, 2, 0,
+            static const char *styles[] = {"Full", "Compact", "Frame rate only"};
+            if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
+            opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
                        "Full: the GPU and its driver, frame rate and frame times with 48 s charts, CPU clocks and caps, "
                        "GPU time, memory, temperatures, power and thermal state. Compact: one line - FPS, FPS+FG (with "
                        "frame generation's in-between frames: about twice FPS while it generates), frame time, the "
-                       "app's RAM and the temperatures.");
+                       "app's RAM and the temperatures, each of them can be hidden below. Frame rate only: just the "
+                       "number.");
             if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 100;
             if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
             opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 100, "%d%%", "How big the overlay is.");
             opt_int("Overlay opacity", &g_settings.overlay_opacity, 20, 100, 5, 100, "%d%%",
                     "How see-through the overlay is: lower lets more of the game show through.");
+            if (g_settings.overlay_bg < 0 || g_settings.overlay_bg > 100) g_settings.overlay_bg = 100;
+            opt_int("Overlay background", &g_settings.overlay_bg, 0, 100, 10, 100, "%d%%",
+                    "The panel behind the text: 0% leaves the text alone over the game, with a dark outline to keep it "
+                    "readable. The opacity above still applies to all of it.");
+            opt_toggle("Color the frame rate", &g_settings.overlay_fps_color, true,
+                       "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, "
+                       "red well below it.");
             static const struct { int bit; const char *label, *desc; } items[] = {
                 {OVERLAY_FPS, "Frame rate and frame time", "The frame rate and frame time, their graph and 48 s charts."},
                 {OVERLAY_GPU, "GPU", "The GPU's maker, Turnip and the driver package, the GPU's time a frame, its load "
@@ -534,8 +543,10 @@ static void tab_display(void) {
                                                               "level."},
                 {OVERLAY_THERMAL, "Thermal state", "Android's thermal state: how much the phone is holding back for heat."},
             };
-            if (g_settings.overlay_style == 0)
+            if (g_settings.overlay_style != 2)  // (the full style's six, the compact line's three; the frame rate alone: none)
                 for (const auto &it : items) {
+                    if (g_settings.overlay_style == 1 && !(it.bit & (OVERLAY_FPS | OVERLAY_MEMORY | OVERLAY_BATTERY)))
+                        continue;
                     bool on = (g_settings.overlay_items & it.bit) != 0;
                     if (opt_toggle(it.label, &on, true, it.desc))
                         g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
