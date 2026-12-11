@@ -61,6 +61,11 @@ struct QEvent {
 static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<QEvent> q_events;
 static float g_pixel_density = 1;
+#ifdef __ANDROID__
+float g_screen_dp = 0;  // the screen's density (Android: px a dp) and height in pixels, for ui/perf_overlay.mm
+int g_screen_h_px = 0;
+ImFont *g_overlay_font;  // the performance overlay's text: Android's Roboto, as Swap2-Native's (ui/perf_overlay.mm)
+#endif
 
 static void push(const QEvent &e) {
     pthread_mutex_lock(&q_lock);
@@ -288,6 +293,14 @@ bool menu_handle_event(const SDL_Event *e) {
 void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
+#ifdef __ANDROID__
+    {  // (the performance overlay sizes itself in Android's dp, as the other ports' and Swap2-Native's: ui/perf_overlay.mm)
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(w, &pw, &ph);
+        g_screen_h_px = ph;
+        g_screen_dp = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(w));
+    }
+#endif
     static bool text_input;
     bool want_text = capturing();
 #ifdef __ANDROID__
@@ -395,6 +408,14 @@ static void init(void) {
         g_menu_font = io.Fonts->AddFontFromFileTTF(baloo, 39, &cfg);
         g_menu_font_big = io.Fonts->AddFontFromFileTTF(baloo, 72, &cfg);
     }
+#ifdef __ANDROID__
+    for (const char *p : {"/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf"}) {
+        if (FILE *f = fopen(p, "rb")) fclose(f);
+        else continue;
+        g_overlay_font = io.Fonts->AddFontFromFileTTF(p, 48, &cfg);
+        break;
+    }
+#endif
     if (!g_font) g_font = io.Fonts->AddFontDefault();
     if (!g_font_big) g_font_big = g_font;
     if (!g_menu_font || !g_menu_font_big) g_menu_font = g_font, g_menu_font_big = g_font_big;
@@ -514,11 +535,10 @@ static void tab_display(void) {
             static const char *styles[] = {"Full", "Compact", "Frame rate only"};
             if (g_settings.overlay_style < 0 || g_settings.overlay_style > 2) g_settings.overlay_style = 0;
             opt_choice("Overlay style", &g_settings.overlay_style, styles, 3, 0,
-                       "Full: the GPU and its driver, frame rate and frame times with 48 s charts, CPU clocks and caps, "
-                       "GPU time, memory, temperatures, power and thermal state. Compact: one line - FPS, FPS+FG (with "
-                       "frame generation's in-between frames: about twice FPS while it generates), frame time, the "
-                       "app's RAM and the temperatures, each of them can be hidden below. Frame rate only: just the "
-                       "number.");
+                       "Full: the GPU, frame rate and frame time with 48 s charts, CPU clock caps, temperatures, battery, "
+                       "free memory and thermal state. Compact: one line - frame rate, frame time, RAM and temperatures, "
+                       "each of them can be hidden below. Frame rate only: just the number. Double-tap the overlay to "
+                       "switch; drag it to move it.");
             if (g_settings.overlay_scale < 40 || g_settings.overlay_scale > 150) g_settings.overlay_scale = 100;
             if (g_settings.overlay_opacity < 20 || g_settings.overlay_opacity > 100) g_settings.overlay_opacity = 100;
             opt_int("Overlay size", &g_settings.overlay_scale, 40, 150, 5, 100, "%d%%", "How big the overlay is.");
@@ -532,16 +552,15 @@ static void tab_display(void) {
                        "The frame rate in green while it holds the rate chosen in Frame rate, yellow a little below it, "
                        "red well below it.");
             static const struct { int bit; const char *label, *desc; } items[] = {
-                {OVERLAY_FPS, "Frame rate and frame time", "The frame rate and frame time, their graph and 48 s charts."},
-                {OVERLAY_GPU, "GPU", "The GPU's maker, Turnip and the driver package, the GPU's time a frame, its load "
-                                     "and clock (where the phone lets an app read them) and the time spent waiting on it."},
-                {OVERLAY_CPU, "CPU", "Each CPU cluster's clock and its cap against its highest (an orange dot: the phone "
-                                     "holds the CPU back), the app's CPU share and ADPF."},
-                {OVERLAY_MEMORY, "Memory", "The app's RAM and its 48 s chart, and the phone's used and total RAM (red: "
-                                           "little left)."},
-                {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, power and battery "
+                {OVERLAY_FPS, "Frame rate and frame time", "The game's frames a second and the time of one; with frame "
+                                                           "generation, the game's > the shown rate."},
+                {OVERLAY_THERMAL, "Thermal state", "Android's thermal state, T: 0 (none) to 6 (shutdown): how much the "
+                                                   "phone is holding back for heat."},
+                {OVERLAY_GPU, "GPU time", "The GPU's time for one frame, and its clock where the phone lets an app read it."},
+                {OVERLAY_CPU, "CPU clock caps", "Each CPU cluster's current top clock against its highest."},
+                {OVERLAY_BATTERY, "Battery and temperatures", "The SoC's and the battery's temperature, and the battery's "
                                                               "level."},
-                {OVERLAY_THERMAL, "Thermal state", "Android's thermal state: how much the phone is holding back for heat."},
+                {OVERLAY_MEMORY, "Memory", "The game's memory (and its chart) and the phone's free memory."},
             };
             if (g_settings.overlay_style != 2)  // (the full style's six, the compact line's three; the frame rate alone: none)
                 for (const auto &it : items) {

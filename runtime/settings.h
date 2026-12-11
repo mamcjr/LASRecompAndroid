@@ -50,7 +50,7 @@ typedef struct {
     bool files_in_place;  // a setup reads the picked romfs/ or romfs.bin where it is, no copy (services/fs.c); off by default
     int overlay_style;    // Show FPS's overlay (ui/perf_overlay.mm): 0 full, 1 compact (one line), 2 the frame rate alone
     float overlay_pos[2]; // its top left, a share of the screen, dragged there with a finger (negative: the corner)
-    int overlay_scale;    // its size, 40-150 % (100: the size it always had), and its opacity, 20-100 %
+    int overlay_scale;    // its size, 40-150 % (100: the other ports' 75 %, Swap2-Native's), and its opacity, 20-100 %
     int overlay_opacity;
     int overlay_bg;       // its panels' opacity, % (0-100; 0: the text alone, outlined in black), under overlay_opacity
     bool overlay_fps_color;  // the frame rate green / yellow / red against the rate aimed at (Frame rate); off: white
@@ -60,10 +60,10 @@ typedef struct {
     int overlay_items;    // what it shows: OVERLAY_* bits (an item switched off isn't drawn; the compact line: FPS,
                           // MEMORY and BATTERY)
 #define OVERLAY_FPS 1      // frame rate and frame time, their graph and 48 s charts
-#define OVERLAY_GPU 2      // the GPU (driver, its time a frame, load and clock, the wait on it)
-#define OVERLAY_CPU 4      // the CPU clusters' clocks and caps, the app's CPU share, ADPF
-#define OVERLAY_MEMORY 8   // the app's RAM (and its chart), the phone's used / total
-#define OVERLAY_BATTERY 16 // temperatures, battery level and power
+#define OVERLAY_GPU 2      // the GPU's time a frame (and its clock, where the phone lets an app read it)
+#define OVERLAY_CPU 4      // the CPU clusters' clock caps
+#define OVERLAY_MEMORY 8   // the app's RAM (and its chart), the phone's free memory
+#define OVERLAY_BATTERY 16 // temperatures and battery level
 #define OVERLAY_THERMAL 32 // Android's thermal state
 #define OVERLAY_ALL 63
     char mods_off[512];   // the game mods turned off in the menu (runtime/mods.c), their folder names separated by '|'
