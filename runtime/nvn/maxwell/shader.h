@@ -136,6 +136,9 @@ extern bool maxwell_no_local_struct;
 // (GLSL) fragment and compute shaders convert halves with unpackHalf2x16 instead of the bitwise h2f (vertex shaders
 // keep it: NVIDIA ran math after unpacked halves in fp16, and depth passes disagreed). Set by the Android backend.
 extern bool maxwell_native_half;
+// Adreno 5xx on Qualcomm's own driver (exec.c): its compute shaders' global memory search unrolled, a jump table
+// structured as ifs (translate.c) - its compiler took 50 s on a compute shader otherwise
+extern bool maxwell_old_adreno;
 // (GLSL) fmin / fmax / saturate as GLSL min / max / clamp: the GPU returns the non-NaN operand and saturates NaN to 0
 // (Adreno, as D3D requires) - what the NaN-testing helpers do. Set by the Android backend.
 extern bool maxwell_fast_minmax;

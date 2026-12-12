@@ -2263,6 +2263,7 @@ typedef struct {
     uint8_t no_int64, map_all, bda, miss_log, brx_window, static_stacks, structured, no_switch, no_local_struct,
         native_half, fast_minmax, no_subgroup;  // (no_subgroup: was padding, 0 - the other devices' keys unchanged)
     uint32_t miss_stages;
+    uint8_t old_adreno;  // (after the rest, hashed only when set: the other devices' keys unchanged)
 } XCfg;
 static XCfg xcfg(bool copy, bool bda) {
     XCfg c = {0};
@@ -2283,6 +2284,7 @@ static XCfg xcfg(bool copy, bool bda) {
     // Vulkan 1.0 (Adreno 5xx): SPIR-V 1.0 has no subgroup operations (maxwell_no_subgroup). LARECOMP_VK_NO_SUBGROUP=1
     // (test): that path on any driver.
     c.no_subgroup = g_vk.api < VK_API_VERSION_1_1 || g_vk.no_subgroup || getenv("LARECOMP_VK_NO_SUBGROUP") != NULL;
+    c.old_adreno = old_adreno();  // (maxwell_old_adreno: compute shaders' global memory search, BRX jump tables)
     return c;
 }
 static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
@@ -2295,12 +2297,16 @@ static void xcfg_apply(const XCfg *c) {  // (translate_lock held)
     maxwell_static_stacks = c->static_stacks;
     maxwell_structured = c->structured;
     maxwell_no_switch = c->no_switch;
+    maxwell_old_adreno = c->old_adreno;
     maxwell_no_local_struct = c->no_local_struct;
     maxwell_native_half = c->native_half;
     maxwell_fast_minmax = c->fast_minmax;
     maxwell_no_subgroup = c->no_subgroup;
 }
-static uint64_t xcfg_hash(XCfg c) { return hmix(0xcbf29ce484222325ull, &c, sizeof c); }
+static uint64_t xcfg_hash(XCfg c) {
+    uint64_t h = hmix(0xcbf29ce484222325ull, &c, offsetof(XCfg, old_adreno));  // (the whole struct before old_adreno)
+    return c.old_adreno ? hmix(h, &c.old_adreno, 1) : h;
+}
 #endif
 
 #ifdef __ANDROID__
@@ -5340,6 +5346,16 @@ void renderer_prepare_tag(char *out, size_t n) {
     snprintf(out, n, "translator %s | %s | %s %s %#x | memory %s | xcfg %016llx", SHADER_TRANSLATOR_ID,
              g_vk.props.deviceName, d.driverName, d.driverInfo, g_vk.props.driverVersion,
              copy ? "copy" : bda ? "placed, pointer" : "placed", (unsigned long long)xcfg_hash(xcfg(copy, bda)));
+}
+
+// Qualcomm's driver (Adreno 540, 2019) keeps no compute pipeline in the pipeline cache (its data stayed a header
+// after one was built), so each start compiled the game's compute shaders again at first use - the chain chomp's
+// (BowWow, Mabe Village; 52 s, 12.5 s with maxwell/translate.c's changes for this driver), the dog not drawn
+// meanwhile (2026-12-05): the list's compute shaders are prepared at boot there (shader_prep_boot), in the
+// background. LARECOMP_NO_CS_PREP=1: not.
+bool renderer_prepare_compute_at_boot(void) {
+    extern bool vk_driver_is_qualcomm(void);
+    return g_vk.dev && vk_driver_is_qualcomm() && old_adreno() && !getenv("LARECOMP_NO_CS_PREP");
 }
 
 static _Atomic int prep_pipe_dups;  // records whose pipeline another record already made

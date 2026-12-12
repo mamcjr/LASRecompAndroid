@@ -36,6 +36,7 @@ bool maxwell_structured;
 bool maxwell_no_switch;
 bool maxwell_no_local_struct;
 bool maxwell_native_half;
+bool maxwell_old_adreno;  // (Adreno 5xx on Qualcomm's driver: exec.c xcfg_apply)
 bool maxwell_fast_minmax;
 const uint8_t *maxwell_dbg_code;
 uint32_t maxwell_dbg_pc;
@@ -1582,10 +1583,16 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
                         sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? %s : ok ? %s : 0u;\n", d, fast, slow);
                     }
                 } else {
+                    // (Adreno 5xx, Qualcomm's driver: the miss logged once for the access, not in each word's select - 172 gmiss calls, each
+                    // an atomic, in the chain chomp's compute shader: its compiler's time, 2026-12-05)
+                    bool once = GMISS_ON(c->stage) && maxwell_old_adreno && d != RZ;
+                    if (once) sp(&c->body, "      if (ok && fw == 0xFFFFFFFFu) gmiss(ga);\n");
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) {
                             c->reg_used[d + k] = 1;
-                            if (GMISS_ON(c->stage))
+                            if (once)
+                                sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : 0u;\n", d + k, k);
+                            else if (GMISS_ON(c->stage))
                                 sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? gmiss(ga) : 0u;\n", d + k, k);
                             else
                                 sp(&c->body, "      r%d = fw != 0xFFFFFFFFu ? gfast_.w[fw + %du] : ok ? gmem_.w[uint(ga >> 2) + %du] : 0u;\n",
@@ -2140,6 +2147,8 @@ static const char *st_jump(SCtx *x, int t) {
         if (!cont && !brk) continue;
         if (l != x->nloops - 1) { x->fail = true; return NULL; }  // (out of two loops)
         if (brk && x->nsw && x->sw_loops[x->nsw - 1] > l) { x->fail = true; return NULL; }  // (break: the switch's)
+        // (maxwell_no_switch: a continue, the do / while's)
+        if (cont && maxwell_no_switch && x->nsw && x->sw_loops[x->nsw - 1] > l) { x->fail = true; return NULL; }
         return cont ? "continue;" : "break;";
     }
     return NULL;
@@ -2239,7 +2248,12 @@ static void st_range_alt(SCtx *x, int a, int end, int opened, int depth, int alt
 // none of them exits, as the state machine's default does.
 static int st_switch(SCtx *x, int k, int end, int depth) {
     const Ctx *c = x->c;
-    if (maxwell_no_switch) { x->fail = true; return -1; }  // (the whole shader keeps its state machine)
+    // Qualcomm (maxwell_no_switch): its compiler crashed on a GLSL switch, and the whole shader kept its state machine
+    // instead - the chain chomp's compute shader (Mabe Village) then took 24 s in vkCreateComputePipelines, 12.5 s
+    // structured (2026-12-05, Adreno 540). The table becomes a chain of ifs in a do / while (false): a case's break
+    // leaves it as it leaves the switch, and one running into the next sets bt to it
+    bool ifs = maxwell_no_switch && maxwell_old_adreno;
+    if (maxwell_no_switch && !ifs) { x->fail = true; return -1; }  // (the whole shader keeps its state machine)
     int bx = x->b[k].brx;
     uint64_t w = x->w[x->c->brx[bx].at];
     int ra = (int)bits(w, 8, 8), n = 0;
@@ -2270,7 +2284,8 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
     if (!n) { x->fail = true; return -1; }
     char r[8];
     if (ra == RZ) strcpy(r, "0u"); else snprintf(r, sizeof r, "r%d", ra);
-    sp(&x->out, "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  switch (bt) {\n",
+    sp(&x->out, ifs ? "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  do {\n"
+                    : "  { uint bt = %uu + %s + 0x%08xu; if (((bt >> 3) & 3u) == 0u) bt += 8u;\n  switch (bt) {\n",
        x->c->brx[bx].at * 8 + 8, r, (uint32_t)sbits(w, 20, 24));
     x->sw_loops[x->nsw++] = x->nloops;
     bool ex0 = x->exit_used;
@@ -2285,13 +2300,16 @@ static int st_switch(SCtx *x, int k, int end, int depth) {
         // exit_now - and skipped the rest of the shader: an alpha test's discard, the outputs; and Qualcomm's compiler
         // crashed on that fall into default)
         if (q == n - 1) ends = true;
-        sp(&x->out, "  case %uu: {\n", x->b[tb[q]].s * 8);
+        sp(&x->out, ifs ? "  if (bt == %uu) {\n" : "  case %uu: {\n", x->b[tb[q]].s * 8);
         st_range_alt(x, tb[q], e, -1, depth + 1, ends ? stop : -1);
-        sp(&x->out, ends ? "  break; }\n" : "  }\n");
+        if (ends) sp(&x->out, "  break; }\n");
+        else if (ifs) sp(&x->out, "  bt = %uu; }\n", x->b[tb[q + 1]].s * 8);
+        else sp(&x->out, "  }\n");
     }
     x->nsw--;
     x->exit_used = true;
-    sp(&x->out, "  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
+    sp(&x->out, ifs ? "  exit_now = true;\n  } while (false);\n  if (exit_now) break;\n  }\n"
+                    : "  default: exit_now = true; break;\n  }\n  if (exit_now) break;\n  }\n");
     (void)ex0;
     return J;
 }
@@ -2434,7 +2452,19 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
         sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
            c->uses_gmem_store ? "" : "readonly ");
-        if (maxwell_gmem_map_all)  // (Android's copy mode: the tables are sorted by address and grew with the ranges
+        if (maxwell_gmem_map_all && stage == STAGE_COMPUTE && maxwell_old_adreno) {
+            // (Adreno 5xx on Qualcomm's driver, compute: the search's loop, inlined at each access, made its compiler slow - the chain chomp's
+            // compute shader, 87 accesses: 52 s in vkCreateComputePipelines, the dog not drawn meanwhile (2026-12-05,
+            // Adreno 540). The same search unrolled, with selects: 30 s (37 s with branches, 43 s comparing every
+            // range's start at a constant index); without the last range found kept (gc_: state across the whole
+            // shader): 22 s. lo = the number of ranges starting at or below g, by descending powers of two)
+            sp(&s, "uint gfind(uint g) { uint o, n = gmap[%d].x, lo = 0u, t; ", GMAP_MAX);
+            int p2 = 1;
+            while (p2 * 2 <= GMAP_MAX) p2 *= 2;
+            for (; p2 > 0; p2 >>= 1)
+                sp(&s, "t = lo + %du; lo = t <= n && gmap[min(t - 1u, %du)].x <= g ? t : lo; ", p2, GMAP_MAX);
+            sp(&s, "uvec4 e = gmap[lo == 0u ? 0u : lo - 1u]; o = g - e.x; return lo == 0u || o >= e.y ? 0xFFFFFFFFu : e.z + (o >> 2); }\n");
+        } else if (maxwell_gmem_map_all)  // (Android's copy mode: the tables are sorted by address and grew with the ranges
                                    // learned from misses - a binary search: the lighting reads the light list in its
                                    // inner loop, every read through here)
             sp(&s, "uvec3 gc_ = uvec3(0u, 0u, 0u);\n"  // (the entry last found: the next read nearly always hits it - the
