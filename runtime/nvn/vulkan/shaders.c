@@ -143,6 +143,283 @@ static void sb_put(Sb *b, const char *s, size_t n) {
     memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
 }
 static void sb_str(Sb *b, const char *s) { sb_put(b, s, strlen(s)); }
+
+// ---- cbr(cbN, (rX) + C) with rX proven a multiple of 16 (adreno5_rewrite): the read becomes cbN[(rX >> 4) + C / 16]
+// with a constant component - one vector load shared by the reads of the same base, no selects. The proof looks at the
+// GLSL alone: the last assignment of rX before the read, in straight-line code (no branch, loop or label in between,
+// braces balanced), must be a XMAD product by a constant multiple of 16 (plus a proven-aligned addend), a left shift,
+// a sum of aligned values or a literal. Anything else: the general read (cbsel_), as before.
+static int tz32(uint32_t v) { return v ? __builtin_ctz(v) : 32; }
+static bool straight(const char *a, const char *b) {  // [a, b): no control flow, braces never below their start
+    int depth = 0;
+    static const char *const kw[] = {"if (", "for (", "while", "else", "case ", "default:", "break;", "continue;", "return",
+                                     "do {", "switch", "discard"};
+    for (const char *q = a; q < b; q++) {
+        if (*q == '{') depth++;
+        else if (*q == '}') { if (--depth < 0) return false; }
+        else for (size_t k = 0; k < sizeof kw / sizeof kw[0]; k++) if (!strncmp(q, kw[k], strlen(kw[k]))) return false;
+    }
+    return depth == 0 || depth > 0;  // (opened scopes are xmad blocks the read sits in: fine)
+}
+// last "rN = " assignment before pos (statement start), NULL if none
+static const char *last_assign(const char *src, const char *pos, int reg) {
+    char pat[16];
+    int l = snprintf(pat, sizeof pat, "r%d = ", reg);
+    for (const char *q = pos - l; q >= src; q--) {
+        if (strncmp(q, pat, (size_t)l)) continue;
+        char pc = q > src ? q[-1] : ' ';
+        if (pc == ' ' || pc == '\n' || pc == '{' || pc == ';') return q;
+    }
+    return NULL;
+}
+static int align_of(const char *src, const char *pos, int reg, int depth);
+static int align_expr(const char *src, const char *at, const char *e, int depth) {  // known trailing zero bits of e
+    unsigned v; int r, used = 0;
+    while (*e == ' ' || *e == '(') e++;
+    if (sscanf(e, "0x%xu%n", &v, &used) == 1 && used) return tz32(v);
+    if (sscanf(e, "%uu%n", &v, &used) == 1 && used) return tz32(v);
+    if (sscanf(e, "r%d%n", &r, &used) == 1 && used) {
+        const char *t = e + used;
+        while (*t == ')' || *t == ' ') t++;
+        if (*t == ';' || *t == ',') return align_of(src, at, r, depth + 1);
+    }
+    return 0;
+}
+// assignments of rN in the whole source ("uint rN = 0u;", its declaration, aside)
+static int assign_count(const char *src, int reg) {
+    char pat[16];
+    int l = snprintf(pat, sizeof pat, "r%d = ", reg), n = 0;
+    for (const char *q = src; (q = strstr(q, pat)); q += l) {
+        char pc = q > src ? q[-1] : ' ';
+        if (!(pc == ' ' || pc == '\n' || pc == '{' || pc == ';')) continue;
+        if (q >= src + 5 && !strncmp(q - 5, "uint ", 5) && !strncmp(q + l, "0u;", 3)) continue;
+        n++;
+    }
+    return n;
+}
+// The assignment at a reaches pos on every path, unchanged: no other assignment of rN in between, the block a sits in
+// never left (braces never below a's depth), and no loop entered or case label crossed on the way (a loop body or a
+// case could reach pos without passing a). break / continue / return in between only skip pos.
+static bool dominates(const char *a, const char *pos, int reg) {
+    // Walk from the assignment to the read. Blocks are tracked: an assignment of rN inside a block that closed before
+    // pos still reaches pos (the block may have run) - except the "then" part of an if / else when pos is inside its
+    // "else" part, and the part of an if whose condition is the exact negation of an if pos is in (if (!(pK)) {...}
+    // and later if (!(!pK)) / if (pK) with pK not assigned in between: they never both run).
+    char pat[16];
+    int l = snprintf(pat, sizeof pat, "r%d = ", reg);
+    enum { MAXD = 64 };
+    struct { bool asg, sib; char cond[16]; } fr[MAXD];  // asg: rN assigned in it (or a closed child that may have run)
+    int d = 0;
+    memset(&fr[0], 0, sizeof fr[0]);
+    struct { char cond[16]; bool asg; const char *end; } closed_if[32];  // ifs closed at this depth with an assignment
+    int nci = 0;
+    static const char *const kw[] = {"for (", "while (", "while(", "do {", "case ", "default:"};
+    const char *q = strchr(a, ';');
+    if (!q) return false;
+    for (q++; q < pos; q++) {
+        for (size_t k = 0; k < sizeof kw / sizeof kw[0]; k++) if (*q == kw[k][0] && !strncmp(q, kw[k], strlen(kw[k]))) return false;
+        if (*q == 'r' && !strncmp(q, pat, (size_t)l) && (q[-1] == ' ' || q[-1] == '\n' || q[-1] == '{' || q[-1] == ';')) {
+            if (d == 0) return false;
+            fr[d].asg = true;
+            continue;
+        }
+        if (*q == 'p' && q[1] >= '0' && q[1] <= '9') {  // a predicate assigned: forget the ifs testing it
+            int pk, u = 0;
+            if (sscanf(q, "p%d = %n", &pk, &u) == 1 && u && (q[-1] == ' ' || q[-1] == '\n' || q[-1] == '{')) {
+                char c1[16];
+                snprintf(c1, sizeof c1, "p%d", pk);
+                for (int k = 0; k < nci; k++) if (strstr(closed_if[k].cond, c1)) closed_if[k].cond[0] = 0;
+            }
+        }
+        if (*q == '{') {
+            if (++d >= MAXD) return false;
+            memset(&fr[d], 0, sizeof fr[d]);
+            // the condition of an "if (...) {" just before
+            const char *o = q - 1;
+            while (o > a && *o == ' ') o--;
+            if (*o == ')') {
+                const char *st = o;
+                int par = 0;
+                for (; st > a; st--) { if (*st == ')') par++; else if (*st == '(' && --par == 0) break; }
+                if (st - 3 >= a && !strncmp(st - 3, "if ", 3) && o - st - 1 < 15) {
+                    memcpy(fr[d].cond, st + 1, (size_t)(o - st - 1)); fr[d].cond[o - st - 1] = 0;
+                    // an exclusive if closed earlier at this depth (same predicate, negated): its assignments don't reach
+                    for (int k = 0; k < nci; k++) {
+                        int pk1, pk2;
+                        const char *c1 = closed_if[k].cond, *c2 = fr[d].cond;
+                        bool n1 = sscanf(c1, "!(p%d)", &pk1) == 1, n2 = sscanf(c2, "!(!p%d)", &pk2) == 1 || sscanf(c2, "p%d", &pk2) == 1;
+                        if (!n1 || !n2 || pk1 != pk2) continue;
+                        if (closed_if[k].asg && d - 1 >= 0) fr[d].sib = true;  // (marked: excluded below)
+                    }
+                }
+            }
+            continue;
+        }
+        if (*q == '}') {
+            if (d == 0) return false;
+            bool asg = fr[d].asg;
+            const char *n = q + 1;
+            if (!strncmp(n, " else {", 7)) {  // then part closes, else opens: its assignments don't reach the else part
+                fr[d].asg = false; fr[d].sib = asg; fr[d].cond[0] = 0;
+                q = n + 6;  // (at the '{')
+                // (the else part continues at the same depth)
+                continue;
+            }
+            // block closes: what it assigned may have run (merged into the parent) - unless it was an if remembered
+            // for a later exclusive if
+            if (fr[d].cond[0] && nci < 32) {
+                strcpy(closed_if[nci].cond, fr[d].cond);
+                closed_if[nci].asg = asg || fr[d].sib;
+                nci++;
+                // provisional: counted only if no exclusive if follows (resolved at the end)
+                d--;
+                fr[d].asg |= false;
+                if (asg || fr[d + 1].sib) closed_if[nci - 1].end = q;
+                else closed_if[nci - 1].asg = false;
+                continue;
+            }
+            d--;
+            fr[d].asg |= asg || fr[d + 1].sib;
+        }
+    }
+    // pos: an enclosing open block that assigned rN (after a) - the value may differ
+    for (int k = 0; k <= d; k++) if (fr[k].asg) return false;
+    // closed ifs that assigned: they reach pos unless pos is inside an if exclusive with them (fr[..].sib marks it)
+    for (int k = 0; k < nci; k++) {
+        if (!closed_if[k].asg) continue;
+        bool excluded = false;
+        for (int j = 1; j <= d; j++) if (fr[j].sib) excluded = true;
+        if (!excluded) return false;
+    }
+    return true;
+}
+// The assignment at a can't reach pos: the block holding it is the "then" part of an if / else with pos in the
+// "else" part, or an "if (!(pK))" block followed (same level, pK not assigned in between) by an "if (!(!pK))" /
+// "if (pK)" block holding pos.
+static bool excluded(const char *src, const char *a, const char *pos) {
+    int d = 0;
+    const char *q;
+    for (q = a; q < pos; q++) {
+        if (*q == '{') d++;
+        else if (*q == '}' && --d < 0) break;
+    }
+    if (q >= pos) return false;  // (a's block is still open at pos)
+    // q: the '}' closing a's block. Its opening: the matching '{' before a
+    int dd = 0;
+    const char *o = a;
+    for (; o > src; o--) {
+        if (*o == '}') dd++;
+        else if (*o == '{' && dd-- == 0) break;
+    }
+    if (*o != '{') return false;
+    // else part right after, holding pos
+    if (!strncmp(q + 1, " else {", 7)) {
+        int e = 0;
+        const char *r = q + 7;
+        for (; r < pos; r++) { if (*r == '{') e++; else if (*r == '}' && --e < 0) break; }
+        return r >= pos;  // (pos inside the else block)
+    }
+    // "if (!(pK)) {" closed, then at the same level "if (!(!pK)) {" / "if (pK) {" holding pos
+    int pk;
+    const char *c = o - 1;
+    while (*c == ' ') c--;
+    char cond[24] = "";
+    {
+        const char *ifp = NULL;
+        for (const char *z = o - 1; z > o - 24 && z > src; z--) if (!strncmp(z, "if (", 4)) { ifp = z; break; }
+        if (!ifp) return false;
+        size_t n = (size_t)(c - (ifp + 4));
+        if (n >= sizeof cond) return false;
+        memcpy(cond, ifp + 4, n); cond[n] = 0;
+    }
+    if (sscanf(cond, "!(p%d)", &pk) != 1) return false;
+    char want1[24], want2[24], pa[16];
+    snprintf(want1, sizeof want1, "if (!(!p%d)) {", pk);
+    snprintf(want2, sizeof want2, "if (p%d) {", pk);
+    snprintf(pa, sizeof pa, "p%d = ", pk);
+    int lv = 0;
+    for (const char *r = q + 1; r < pos; r++) {
+        if (!strncmp(r, pa, strlen(pa))) return false;
+        if (*r == '{') {
+            if (lv == 0 && (!strncmp(r - (strlen(want1) - 1), want1, strlen(want1)) || !strncmp(r - (strlen(want2) - 1), want2, strlen(want2)))) {
+                int e = 0;
+                const char *t = r + 1;
+                for (; t < pos; t++) { if (*t == '{') e++; else if (*t == '}' && --e < 0) break; }
+                if (t >= pos) return true;
+            }
+            lv++;
+        } else if (*r == '}') { if (--lv < 0) return false; }
+    }
+    return false;
+}
+// the last assignment of rN before pos that can reach it
+static const char *reaching_assign(const char *src, const char *pos, int reg) {
+    const char *p = pos;
+    for (int n = 0; n < 64; n++) {
+        const char *a = last_assign(src, p, reg);
+        if (!a) return NULL;
+        if (!excluded(src, a, pos)) return a;
+        p = a;
+    }
+    return NULL;
+}
+static int align_of(const char *src, const char *pos, int reg, int depth) {
+    if (depth > 6) return 0;
+    const char *a = reaching_assign(src, pos, reg);
+    // the value at pos is that assignment's: straight-line code in between, or the only assignment of rN in the
+    // shader (then rN is either it or its initial 0u, aligned too - loops and branches don't matter)
+    if (!a || (!straight(a, pos) && !dominates(a, pos, reg) && assign_count(src, reg) != 1)) return 0;
+    const char *rhs = a + snprintf(NULL, 0, "r%d = ", reg);
+    unsigned sh; int rm, used = 0;
+    // shift: rN = ((0xSu) >= 32u ? 0u : (rM << (0xSu)));
+    if (sscanf(rhs, "((0x%xu) >= 32u ? 0u : (r%d << (0x%*xu)));%n", &sh, &rm, &used) == 2 && used) {
+        int z = align_of(src, a, rm, depth + 1) + (int)sh;
+        return z > 32 ? 32 : z;
+    }
+    // fused XMAD: rN = ((rM * 0xKu) + C);
+    unsigned kk; int u2 = 0;
+    if (sscanf(rhs, "((r%d * 0x%xu) + %n", &rm, &kk, &u2) == 2 && u2) {
+        int z1 = align_of(src, a, rm, depth + 1) + tz32(kk);
+        int z2 = align_expr(src, a, rhs + u2, depth);
+        if (z1 > 32) z1 = 32;
+        return z1 < z2 ? z1 : z2;
+    }
+    // sum: rN = (rA + rB);
+    int ra, rb;
+    if (sscanf(rhs, "(r%d + r%d);%n", &ra, &rb, &used) == 2 && used) {
+        int za = align_of(src, a, ra, depth + 1), zb = align_of(src, a, rb, depth + 1);
+        return za < zb ? za : zb;
+    }
+    if (!strncmp(rhs, "res;", 4)) {  // the end of a XMAD block: "{ uint xa = ...; uint xb = (B >> s) & 0xFFFFu; ..."
+        const char *blk = NULL;
+        for (const char *q = a; q >= src && a - q < 600; q--) if (!strncmp(q, "{ uint xa = ", 12)) { blk = q; break; }
+        if (!blk) return 0;
+        char body[600];
+        size_t bl = (size_t)(a - blk) < sizeof body - 1 ? (size_t)(a - blk) : sizeof body - 1;
+        memcpy(body, blk, bl); body[bl] = 0;
+        if (strstr(body, "xa = uint(int(short") || strstr(body, "xb = uint(int(short") || strstr(body, "(cc & 1u)") ||
+            strstr(body, "res & 0xFFFFu") || strstr(body, "((xa >> 31)")) return 0;
+        const char *xbp = strstr(body, "uint xb = (");
+        unsigned bv, bs;
+        if (!xbp || sscanf(xbp, "uint xb = (0x%xu >> %u) & 0xFFFFu;", &bv, &bs) != 2) return 0;
+        int zp = tz32((bv >> bs) & 0xFFFFu);
+        if (strstr(body, "prod <<= 16;")) zp += 16;
+        const char *ccp = strstr(body, "uint cc_ = ");
+        if (!ccp) return 0;
+        ccp += 11;
+        int zc;
+        if (!strncmp(ccp, "0u;", 3)) zc = 32;
+        else if (sscanf(ccp, "r%d;%n", &rm, &used) == 1 && used) zc = align_of(src, blk, rm, depth + 1);
+        else if (sscanf(ccp, "r%d + (xbu << 16);%n", &rm, &used) == 1 && used) {
+            int z1 = align_of(src, blk, rm, depth + 1), z2 = 16 + tz32(bv);
+            zc = z1 < z2 ? z1 : z2;
+        } else return 0;
+        int z = zp < zc ? zp : zc;
+        return z > 32 ? 32 : z;
+    }
+    return align_expr(src, a, rhs, depth);
+}
+
 static char *adreno5_rewrite(const char *src, int stage) {
     (void)stage;
     static const char cbr_dyn[] = "#define cbr(cb, off) cb[min((off) >> 4, uint(cb.length() - 1))][((off) >> 2) & 3u]";
@@ -156,6 +433,34 @@ static char *adreno5_rewrite(const char *src, int stage) {
     if (!strstr(src, cbr_dyn) && !strstr(src, guard_txt)) return NULL;
     Sb b = {0};
     for (const char *q = src; *q;) {
+        {   // proven alignment (above; LARECOMP_VK_CBR_PROVE=0: never)
+            static int prove = -1;
+            if (prove < 0) prove = getenv("LARECOMP_VK_CBR_PROVE") ? atoi(getenv("LARECOMP_VK_CBR_PROVE")) : 1;
+            unsigned cbn, rx, cc; int used = 0;
+            if (prove && !strncmp(q, "cbr(cb", 6) && sscanf(q, "cbr(cb%u, (r%u) + %uu)%n", &cbn, &rx, &cc, &used) == 3 &&
+                used > 0 && !(cc & 3) && align_of(src, q, (int)rx, 0) >= 4) {
+                char t[160];
+                snprintf(t, sizeof t, "cb%u[min((r%u >> 4u) + %uu, uint(cb%u.length() - 1))][%u]", cbn, rx, cc >> 4, cbn, (cc >> 2) & 3);
+                sb_str(&b, t); q += used;
+                static int nlog;
+                if (nlog++ < 3) LOG("[shader] constant reads with a proven 16-byte base: read as vectors\n");
+                continue;
+            }
+        }
+        {   // not proven: the same read, fast when the base is a multiple of 16 at run time (in practice it always
+            // is; the test is uniform across a draw's pixels) - exact either way. LARECOMP_VK_CBR_GUARD=0: off.
+            static int guard_on = -1;
+            if (guard_on < 0) guard_on = getenv("LARECOMP_VK_CBR_GUARD") ? atoi(getenv("LARECOMP_VK_CBR_GUARD")) : 1;
+            unsigned cbn, rx, cc; int used = 0;
+            if (guard_on && !strncmp(q, "cbr(cb", 6) && sscanf(q, "cbr(cb%u, (r%u) + %uu)%n", &cbn, &rx, &cc, &used) == 3 &&
+                used > 0 && !(cc & 3)) {
+                char t[320];
+                snprintf(t, sizeof t, "((r%u & 0xF000000Fu) == 0u ? cb%u[min((r%u >> 4u) + %uu, uint(cb%u.length() - 1))][%u] : "
+                                      "cbsel_(cb%u[min((r%u + %uu) >> 4, uint(cb%u.length() - 1))], ((r%u + %uu) >> 2) & 3u))",
+                         rx, cbn, rx, cc >> 4, cbn, (cc >> 2) & 3, cbn, rx, cc, cbn, rx, cc);
+                sb_str(&b, t); q += used; continue;
+            }
+        }
         if (!strncmp(q, cbr_dyn, sizeof cbr_dyn - 1)) { sb_str(&b, cbr_sel); q += sizeof cbr_dyn - 1; continue; }
         if (!strncmp(q, guard_txt, sizeof guard_txt - 1)) { sb_str(&b, "guard < 100000u && !exit_now;"); q += sizeof guard_txt - 1; continue; }
         sb_put(&b, q, 1); q++;
