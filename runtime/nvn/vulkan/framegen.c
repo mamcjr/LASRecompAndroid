@@ -48,7 +48,8 @@ static const char kWarp[] =
     "layout(location = 0) out vec4 o;\n"
     // m0.x: the in-between frame's step (a share of the real frame's period); rect: the game picture in the window (uv);
     // crop: the part of the presented picture shown there; a: flags (1 y flip: game NDC up = the image's first row, 2 depth in
-    // [-1, 1], 4 present flip, 8 comp in the game's layout, 16 sRGB-encoded picture, 32 objects' own movement), Link's radius (uv, 0 = none), his depth, the mode; b: Link (uv), the depth's scale (zw)
+    // [-1, 1], 4 present flip, 8 comp in the game's layout, 16 sRGB-encoded picture, 32 objects' own movement, 64 output
+    // sRGB-encoded), Link's radius (uv, 0 = none), his depth, the mode; b: Link (uv), the depth's scale (zw)
     "layout(push_constant) uniform P { vec4 m0; vec4 m1; vec4 m2; vec4 m3; vec4 rect; vec4 crop; vec4 a; vec4 b; } p;\n"
     "bool flag(uint f) { return (uint(p.a.x) & f) != 0u; }\n"
     // (flag 8: comp is the presented picture in the game's texture layout, sampled at game uv; else the window picture)
@@ -99,7 +100,7 @@ static const char kWarp[] =
     "  float z = 1.0 / max(1.0 - textureLod(depthT, g * p.b.zw, 0.0).r, 1e-6);\n"
     "  return abs(z - f.z) > 0.15 * f.z ? vec2(0.0) : f.xy * p.m0.x;\n"
     "}\n"
-    "void main() {\n"
+    "void main_() {\n"
     // (outside the game picture first: the plain copy below, sampled there, stretched the picture's last column of
     // pixels across the black bars - every in-between frame with the camera still)
     "  if (any(lessThan(uv, p.rect.xy)) || any(greaterThan(uv, p.rect.xy + p.rect.zw))) { o = flag(8u) ? vec4(0.0, 0.0, 0.0, 1.0) : textureLod(comp, uv, 0.0); return; }\n"
@@ -123,7 +124,12 @@ static const char kWarp[] =
     "  if (ws > 0.0) bg = mix(bg, sceneAt(s), ws);\n"
     // the HUD and its surroundings stay as in the real frame, fading into the moved scenery over a quarter texel
     "  o = vec4(w > 0.0 ? mix(bg, compAt(g).rgb, w) : bg, 1.0);\n"
-    "}\n";
+    "}\n"
+    // (flag 64: the presented picture's source is linear - LARECOMP_VK_PRESENT_CONV, Adreno 5xx: the game's conversion
+    // copy into its sRGB image skipped, the present encoding it (present.frag enc) - encoded the same: left linear, the
+    // in-between frames were darker than the real ones, the picture's brightness flickering while the camera moved)
+    "vec3 se(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n"
+    "void main() { main_(); if (flag(64u)) o.rgb = se(o.rgb); }\n";
 
 // Once per real frame with in-between ones (fg_copy_window, after the HUD mask), at the mask's size (a quarter of the
 // presented picture): what kWarp did per pixel and per iteration - the depth averaged over ~9x9 pixels (five plain
@@ -903,8 +909,9 @@ bool fg_draw(VkCommandBuffer cb, VkFormat fmt, uint32_t ww, uint32_t wh, TexBack
     // the depth's own layout NDC up is the image's bottom row - no y flip. With it the in-between frame moved the
     // scenery backwards when the camera moved vertically: -5 / +17 pixels per shown frame instead of +6 / +6, S20 FE)
     bool srgb = fin->format == VK_FORMAT_R8G8B8A8_SRGB || fin->format == VK_FORMAT_B8G8R8A8_SRGB;
+    extern float g_present_enc;  // (exec.c: the present encodes its linear source - LARECOMP_VK_PRESENT_CONV)
     pc.a[0] = (float)((nvn_window_origin() != 0 ? 1 : 0) | (nvn_depth_mode() == 0 ? 2 : 0) | (flip_present ? 4 : 0) | (psrc ? 8 : 0) |
-                      (srgb ? 16 : 0) | (g_flow_ok ? 32 : 0));
+                      (srgb ? 16 : 0) | (g_flow_ok ? 32 : 0) | (g_present_enc > 0.5f ? 64 : 0));
     pc.a[1] = 0, pc.a[2] = 0, pc.b[0] = pc.b[1] = 0;
     link_on_screen(pc.a[0], pc.b, &pc.a[1], &pc.a[2]);
     // a camera that didn't move: the real picture again, without the per-pixel reprojection
