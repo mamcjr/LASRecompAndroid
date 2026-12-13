@@ -66,6 +66,7 @@ typedef struct {
 #define OVERLAY_BATTERY 16 // temperatures and battery level
 #define OVERLAY_THERMAL 32 // Android's thermal state
 #define OVERLAY_ALL 63
+#define OVERLAY_LOW1 64     // the 1% low (both styles); off by default - outside OVERLAY_ALL, so a saved 63 keeps it off
     char mods_off[512];   // the game mods turned off in the menu (runtime/mods.c), their folder names separated by '|'
     // Driver compatibility (the start screen's Saves & files tab, ui/launcher.mm), for GPUs where a Turnip path draws
     // wrong: read when the game starts (gpu_heap) or when the app starts (turnip_lrz, log_file). -1 Automatic: on for

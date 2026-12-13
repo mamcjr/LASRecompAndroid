@@ -308,6 +308,8 @@
  "Limites de clock da CPU"},
 {"The game's memory (and its chart) and the phone's free memory.",
  "A memória do jogo (e seu gráfico) e a memória livre do celular."},
+{"The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with the stutters a steady average hides. Shows -- until 100 frames; starts over after the menu, the background or a restart.",
+ "A taxa do 1% de quadros mais lentos do jogo nos últimos 10 s: cai com os engasgos que uma média estável esconde. Mostra -- até 100 quadros; recomeça depois do menu, do segundo plano ou de um reinício."},
 {"Battery and temperatures",
  "Bateria e temperaturas"},
 {"The SoC's and the battery's temperature, and the battery's level.",

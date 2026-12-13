@@ -76,6 +76,11 @@ void rt_request_reboot(int kind) {
     g_reboot = kind;
 }
 int rt_reboot_requested(void) { return g_reboot; }
+#ifdef __ANDROID__
+// (the reboots done: ui/perf_overlay.mm starts its 1% low over after one)
+static _Atomic unsigned g_reboots;
+unsigned rt_reboot_count(void) { return g_reboots; }
+#endif
 
 // LARECOMP_REBOOT_AT=<frame>:<seed | vanilla | title>[,...] (test): at that presented frame, switch to the seed /
 // vanilla in place, or go back to the start screen (with LARECOMP_LAUNCHER_AUTOPLAY it plays the saved choice).
@@ -135,6 +140,9 @@ static void teardown(void) {
     backend_guest_memory_reset();
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
+#ifdef __ANDROID__
+    g_reboots++;
+#endif
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
 }
 

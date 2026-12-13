@@ -570,6 +570,15 @@ static void tab_display(void) {
                     if (opt_toggle(it.label, &on, true, it.desc))
                         g_settings.overlay_items = on ? g_settings.overlay_items | it.bit : g_settings.overlay_items & ~it.bit;
                 }
+            if (g_settings.overlay_style != 2) {  // (both styles - the compact line shows it after the frame time - and
+                                                  // off by default: settings.h)
+                bool on = (g_settings.overlay_items & OVERLAY_LOW1) != 0;
+                if (opt_toggle("1% Low", &on, false,
+                               "The frame rate of the slowest 1% of the game's frames over the last 10 s: it drops with "
+                               "the stutters a steady average hides. Shows -- until 100 frames; starts over after the "
+                               "menu, the background or a restart."))
+                    g_settings.overlay_items = on ? g_settings.overlay_items | OVERLAY_LOW1 : g_settings.overlay_items & ~OVERLAY_LOW1;
+            }
         }
         opt_indent(-1);
     }
