@@ -202,7 +202,7 @@ void settings_load(void) {
         else if (!strcmp(key, "overlay_pos")) sscanf(val, "%f,%f", &g_settings.overlay_pos[0], &g_settings.overlay_pos[1]);
         else if (!strcmp(key, "overlay_scale")) g_settings.overlay_scale = atoi(val);
         else if (!strcmp(key, "overlay_opacity")) g_settings.overlay_opacity = atoi(val);
-        else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val) & OVERLAY_ALL;
+        else if (!strcmp(key, "overlay_items")) g_settings.overlay_items = atoi(val) & (OVERLAY_ALL | OVERLAY_LOW1);
         else if (!strcmp(key, "rumble")) g_settings.rumble = atoi(val) != 0;
         else if (!strcmp(key, "rumble_strength")) g_settings.rumble_strength = atoi(val) < 25 || atoi(val) > 100 ? 100 : atoi(val);
         else if (!strcmp(key, "rumble_phone")) g_settings.rumble_phone = atoi(val) != 0;
