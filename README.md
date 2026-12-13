@@ -42,6 +42,16 @@ Current goal: buy a **POCO X7 Pro ($455)**, a test device equipped with a MediaT
 
 > **Pix (Brazil only — random key):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## New in 0.5.15
+
+An optional 1% Low in the performance overlay.
+
+[Download the v0.5.15 preview APK](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.15).
+
+- **1% Low**: the frame rate of the slowest 1% of the game's frames over the last 10 s, which drops with the stutters an average hides. Off by default; turn it on in Video > Overlay settings. Shown in the full and compact styles.
+
+Validation: on a Redmi Note 12 Pro+ (Mali-G68), the full and compact styles, and the value starting over after the menu and the background.
+
 ## New in 0.5.14
 
 A new performance overlay, the same as in my other ports, and three more Adreno 5xx optimizations by ES-Six.

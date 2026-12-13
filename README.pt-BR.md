@@ -42,6 +42,16 @@ A meta atual do projeto é adquirir um **POCO X7 Pro (US$ 455)**, um celular de 
 
 > **Chave Pix (chave aleatória):** `6c326b56-6caf-4c3a-bcf7-1fa8ad2abd16`
 
+## Novidades da 0.5.15
+
+Um 1% Low opcional no overlay de desempenho.
+
+[Baixe o APK de preview v0.5.15](https://github.com/mamcjr/LASRecompAndroid/releases/tag/v0.5.15).
+
+- **1% Low**: a taxa do 1% de quadros mais lentos do jogo nos últimos 10 s, que cai com os engasgos que a média esconde. Vem desligado; ligue em Vídeo > Ajustes do overlay. Aparece nos estilos completo e resumido.
+
+Validação: num Redmi Note 12 Pro+ (Mali-G68), os estilos completo e resumido, e o valor recomeçando depois do menu e do segundo plano.
+
 ## Novidades da 0.5.14
 
 Um overlay de desempenho novo, igual ao dos meus outros ports, e mais três otimizações para o Adreno 5xx do ES-Six.
