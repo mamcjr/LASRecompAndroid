@@ -6485,9 +6485,10 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 static VkPipelineLayout present_layout;
 static VkDescriptorSetLayout present_set_layout;
 
-static VkPipeline present_pipeline(VkFormat fmt) {
-    static struct { VkFormat f; VkPipeline p; } cache[4];
-    for (int i = 0; i < 4; i++) if (cache[i].p && cache[i].f == fmt) return cache[i].p;
+// fs: present.frag, or present_bicubic.frag (Android: Upscaler "Bicubic", vk_present_draw)
+static VkPipeline present_pipeline_fs(VkFormat fmt, const char *fs) {
+    static struct { VkFormat f; const char *fs; VkPipeline p; } cache[6];
+    for (int i = 0; i < 6; i++) if (cache[i].p && cache[i].f == fmt && !strcmp(cache[i].fs, fs)) return cache[i].p;
     if (!present_layout) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
@@ -6501,7 +6502,7 @@ static VkPipeline present_pipeline(VkFormat fmt) {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vk_builtin_shader("present.vert"), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader("present.frag"), .pName = "main"}};
+         .module = vk_builtin_shader(fs), .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -6525,9 +6526,10 @@ static VkPipeline present_pipeline(VkFormat fmt) {
                                        .renderPass = vk_rp_compat(1, &fmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)};
     VkPipeline p;
     VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
-    for (int i = 0; i < 4; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].p = p; break; }
+    for (int i = 0; i < 6; i++) if (!cache[i].p) { cache[i].f = fmt; cache[i].fs = fs; cache[i].p = p; break; }
     return p;
 }
+static VkPipeline present_pipeline(VkFormat fmt) { return present_pipeline_fs(fmt, "present.frag"); }
 
 // Scanout shows the bytes the game wrote: sRGB images are read through a UNORM view (no decode), like metal.m.
 static VkImageView raw_view(TexBackend *b) {
@@ -6776,13 +6778,30 @@ VkImageView vk_last_present_src(void) { return g_present_src; }
 #endif
 void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
-    VkImageView src = post_process(cb, b, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh);
+    double ow = pv[6] > 0 ? vw / pv[6] : vw, oh = pv[7] > 0 ? vh / pv[7] : vh;  // (the whole image's size in the window)
+    VkImageView src = post_process(cb, b, ow, oh);
+    VkPipeline p;
+    bool linear = true;
 #ifdef __ANDROID__
     g_present_src = src;
+    // Upscaler "Nearest neighbor" / "Bicubic": this draw scales the image up itself (post_process leaves it as it is),
+    // with the nearest sampler or present_bicubic.frag (shaders.c); only when it is scaled up (Match display: 1:1).
+    // Frame generation's in-between frames keep their own sampling (framegen.c).
+    int up = ow > b->width + 1 || oh > b->height + 1 ? g_settings.upscaler : UPSCALE_BILINEAR;
+    linear = up != UPSCALE_NEAREST;
+    p = present_pipeline_fs(g_vk.sc_format, up == UPSCALE_BICUBIC ? "present_bicubic.frag" : "present.frag");
+    {
+        static int last = -1;
+        if ((up == UPSCALE_NEAREST || up == UPSCALE_BICUBIC ? up : 0) != last)
+            LOG("[present] %ux%u -> %.0fx%.0f: %s\n", b->width, b->height, ow, oh,
+                up == UPSCALE_NEAREST ? "nearest" : up == UPSCALE_BICUBIC ? "bicubic" : "bilinear (or post_process's)");
+        last = up == UPSCALE_NEAREST || up == UPSCALE_BICUBIC ? up : 0;
+    }
+#else
+    p = present_pipeline(g_vk.sc_format);
 #endif
-    VkPipeline p = present_pipeline(g_vk.sc_format);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii = {vk_default_sampler(linear), src, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);

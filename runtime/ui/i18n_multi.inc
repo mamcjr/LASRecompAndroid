@@ -44,6 +44,8 @@
     {"Dynamic", "Dinámica", "Dynamique", "Dynamisch", "Dinamica", "Dynamisch"},
     {"Upscaler", "Escalado", "Mise à l'échelle", "Skalierung", "Upscaler", "Opschaling"},
     {"Bilinear", "Bilineal", "Bilinéaire", "Bilinear", "Bilineare", "Bilineair"},
+    {"Nearest neighbor", "Vecino más cercano", "Plus proche voisin", "Nächster Nachbar", "Vicino più prossimo", "Naaste buur"},
+    {"Bicubic", "Bicúbico", "Bicubique", "Bikubisch", "Bicubico", "Bicubisch"},
     {"Anti-aliasing", "Antialiasing", "Anticrénelage", "Kantenglättung", "Antialiasing", "Anti-aliasing"},
     {"Game", "Juego", "Jeu", "Spiel", "Gioco", "Spel"},
     {"Sound", "Sonido", "Son", "Ton", "Audio", "Geluid"},

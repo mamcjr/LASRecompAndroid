@@ -659,12 +659,16 @@ static void tab_display(void) {
                          "edge-aware upscaling and sharpening, sharper. Bilinear: plain and soft.";
 #endif
 #ifdef __ANDROID__  // (+ Qualcomm's Snapdragon GSR 1: one pass, made for phones - exec.c post_process)
-        static const char *ups_a[] = {"Bilinear", "AMD FSR 1", "Snapdragon GSR 1"};
-        static const int ups_mode[] = {UPSCALE_BILINEAR, UPSCALE_FSR1, UPSCALE_SGSR1};
-        ud = "How the image is scaled up to the window when it renders at a lower resolution. AMD FSR 1: edge-aware "
-             "upscaling and sharpening, sharper. Snapdragon GSR 1: Qualcomm's upscaler made for phones, in a single pass "
-             "- sharp edges, lighter on the GPU. Bilinear: plain and soft.";
-        int ui = g_settings.upscaler == UPSCALE_SGSR1 ? 2 : g_settings.upscaler == UPSCALE_BILINEAR ? 0 : 1;
+        // (+ Nearest neighbor and Bicubic: the present's own sampling, exec.c vk_present_draw)
+        static const char *ups_a[] = {"Nearest neighbor", "Bilinear", "Bicubic", "AMD FSR 1", "Snapdragon GSR 1"};
+        static const int ups_mode[] = {UPSCALE_NEAREST, UPSCALE_BILINEAR, UPSCALE_BICUBIC, UPSCALE_FSR1, UPSCALE_SGSR1};
+        ud = "How the image is scaled up to the window when it renders at a lower resolution. Nearest neighbor: each "
+             "pixel just made bigger, blocky. Bilinear: plain and soft. Bicubic: a little sharper than bilinear, but heavier "
+             "on the GPU (about 9 ms a frame on a Mali-G68). AMD FSR 1: edge-aware upscaling and sharpening, sharper. Snapdragon GSR 1: "
+             "Qualcomm's upscaler made for phones, in a single pass - sharp edges, lighter on the GPU.";
+        int ui = 3;  // (AMD FSR 1: anything else)
+        for (int i = 0; i < 5; i++)
+            if (g_settings.upscaler == ups_mode[i]) ui = i;
 #else
         int ui = g_settings.upscaler == UPSCALE_BILINEAR ? 0 : 1;
 #endif
@@ -675,7 +679,7 @@ static void tab_display(void) {
             opt_disable_next();
         }
 #ifdef __ANDROID__
-        if (opt_choice("Upscaler", &ui, ups_a, 3, 1, ud)) g_settings.upscaler = ups_mode[ui];
+        if (opt_choice("Upscaler", &ui, ups_a, 5, 3, ud)) g_settings.upscaler = ups_mode[ui];
 #else
         if (opt_choice("Upscaler", &ui, ups, 2, 1, ud)) g_settings.upscaler = ui ? UPSCALE_SHARP : UPSCALE_BILINEAR;
 #endif
