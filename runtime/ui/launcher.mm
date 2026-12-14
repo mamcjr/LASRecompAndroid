@@ -27,6 +27,7 @@
 #include "option_rows.h"
 #include "settings_theme.h"
 #include "osk.h"
+#include "discord_button.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -2438,6 +2439,14 @@ extern "C" void launcher_run(const char *root) {
                     if (hot) dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), IM_COL32(255, 255, 255, 20), 8 * sc);
                     dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
                     dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
+#ifdef __ANDROID__
+                    {  // the project's Discord server (discord_button.h), before the X
+                        float dh = 40 * sc, fs = ImGui::GetFontSize();
+                        ImVec2 dsz = discord_size(ImGui::GetFont(), fs, dh, sc);
+                        if (discord_button(ImVec2(p.x - 16 * sc - dsz.x, p.y + (bx - dh) * 0.5f), ImGui::GetFont(), fs, dh, sc))
+                            SDL_OpenURL(DISCORD_INVITE);
+                    }
+#endif
                 }
                 bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);  // (before the pages run, like the menu)
                 menu_tabs_draw(sc, g_font_small, g_font_menu, false, prelaunch_tab);
@@ -2809,6 +2818,15 @@ extern "C" void launcher_run(const char *root) {
                 ImGui::GetWindowDrawList()->AddText(ImVec2(ImGui::GetWindowPos().x + 20 * s, ImGui::GetWindowPos().y + 16 * s),
                                                     IM_COL32(255, 255, 255, 255), b ? b + 1 : f);
             }
+#ifdef __ANDROID__
+            if (page == MAIN) {  // the project's Discord server (discord_button.h), at the top right across from the brand
+                                 // (drawn after the cards: they keep the controller's first focus)
+                float dh = 40 * hc.R, fs = 17 * hc.R;
+                ImVec2 dsz = discord_size(g_font_small, fs, dh, hc.R), wp = ImGui::GetWindowPos();
+                if (discord_button(ImVec2(wp.x + ds.x - 44 * hc.R - dsz.x, wp.y + 38 * hc.R), g_font_small, fs, dh, hc.R))
+                    SDL_OpenURL(DISCORD_INVITE);
+            }
+#endif
             {  // version, and a newer release when the update check found one (lower right). The background is
                // always the title movie's still: bright clouds here, under a shadow banner from the right
                 ImDrawList *dl = ImGui::GetWindowDrawList();
