@@ -246,6 +246,8 @@ void settings_load(void) {
         }
 #ifdef __ANDROID__
         else if (!strcmp(key, "upscaler") && !strcmp(val, "sgsr1")) g_settings.upscaler = UPSCALE_SGSR1;
+        else if (!strcmp(key, "upscaler") && !strcmp(val, "nearest")) g_settings.upscaler = UPSCALE_NEAREST;
+        else if (!strcmp(key, "upscaler") && !strcmp(val, "bicubic")) g_settings.upscaler = UPSCALE_BICUBIC;
 #endif
         else if (!strcmp(key, "upscaler")) g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;  // (metalfx / fsr1: this OS's)
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : AA_SMAA;  // ("fxaa": SMAA now)
@@ -342,7 +344,8 @@ void settings_save(void) {
     fprintf(f, "\n");
 #endif
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1"
-                                  : g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : "bilinear");
+                                  : g_settings.upscaler == UPSCALE_SGSR1 ? "sgsr1" : g_settings.upscaler == UPSCALE_NEAREST ? "nearest"
+                                  : g_settings.upscaler == UPSCALE_BICUBIC ? "bicubic" : "bilinear");
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : "off");
     if (g_settings.res_mode == RES_DYNAMIC) fprintf(f, "resolution = dynamic\n");
     else if (g_settings.res_mode == RES_Q75) fprintf(f, "resolution = 75%%\n");
