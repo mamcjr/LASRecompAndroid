@@ -13,6 +13,7 @@
 
 #include "imgui.h"
 #include "i18n.h"
+#include "discord_button.h"
 #include "option_rows.h"
 #include "settings_theme.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
@@ -1476,6 +1477,14 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
             dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
             if (close) set_open(false);
+#ifdef __ANDROID__
+            {  // the project's Discord server (discord_button.h), before the X
+                float dh = 40 * scale, fs = ImGui::GetFontSize();
+                ImVec2 dsz = discord_size(ImGui::GetFont(), fs, dh, scale);
+                if (discord_button(ImVec2(p.x - 16 * scale - dsz.x, p.y + (bx - dh) * 0.5f), ImGui::GetFont(), fs, dh, scale))
+                    SDL_OpenURL(DISCORD_INVITE);
+            }
+#endif
         }
 
         bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();  // (before the
