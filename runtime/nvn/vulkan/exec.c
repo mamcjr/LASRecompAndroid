@@ -2743,6 +2743,11 @@ static void pipe_fx(PipeFx *k, const DrawFx *x) {
 
 // ================================================================== graphics pipelines
 // Everything a pipeline bakes in, captured by value so it can be built on a worker thread.
+// ZERO_BINDING: the constant stream unbound attributes read ((0, 0, 0, 1)). On Android, where the driver allows only 16
+// bindings (maxVertexInputBindings: MaliSX2 0.7.0, Arm r44p1) binding 16 is past its last one, and the driver read
+// another attribute of the draw wrong; there the stream goes in the highest binding the draw's own streams leave free
+// (vk_zero_binding.h, zero_binding_max) and the key records it as divisor[ZERO_BINDING] = binding + 1 (stream 16 unused
+// then). LARECOMP_VK_ZERO_BINDING=16: binding 16 on any driver, as before.
 #define ZERO_BINDING 16
 typedef struct {
     Prog *prog;
@@ -2830,6 +2835,23 @@ static void pipe_evict(void) {
 }
 #endif
 
+#ifdef __ANDROID__
+// (ZERO_BINDING, PipeKey; vk_zero_binding.h) the highest binding the constant stream may take. LARECOMP_VK_ZERO_BINDING=16:
+// binding 16 on any driver, as before.
+#include "vk_zero_binding.h"
+static uint32_t zero_binding_max(void) {
+    static int zb = -1;
+    if (zb < 0) {
+        const char *e = getenv("LARECOMP_VK_ZERO_BINDING");
+        uint32_t lim = g_vk.props.limits.maxVertexInputBindings;
+        zb = (int)vk_zero_binding_max(lim, e && atoi(e) == 16);
+        LOG("[vk-cap] vertex input bindings %u: unbound attributes' constant stream at %s%s\n", lim,
+            zb == 16 ? "binding 16" : "the highest binding a draw leaves free", e ? " (LARECOMP_VK_ZERO_BINDING)" : "");
+    }
+    return (uint32_t)zb;
+}
+#endif
+
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
 static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
@@ -2892,8 +2914,22 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
         k->attr_bind[i] = stream;
         k->used_streams |= 1u << stream;
     }
+#ifdef __ANDROID__
+    if (k->used_streams >> ZERO_BINDING & 1) {  // (ZERO_BINDING: past the driver's last binding, vk_zero_binding.h)
+        uint32_t zb = vk_zero_slot(k->used_streams & ~(1u << ZERO_BINDING), zero_binding_max());
+        if (zb < ZERO_BINDING) {
+            for (int i = 0; i < 32; i++)
+                if ((k->attr_mask >> i & 1) && k->attr_bind[i] == ZERO_BINDING) k->attr_bind[i] = zb;
+            k->used_streams = (k->used_streams & ~(1u << ZERO_BINDING)) | 1u << zb;
+            k->divisor[ZERO_BINDING] = zb + 1;
+        }
+    }
+#endif
     for (int s = 0; s < 16; s++) {
         if (!(k->used_streams & (1u << s))) continue;
+#ifdef __ANDROID__
+        if (k->divisor[ZERO_BINDING] == (uint32_t)s + 1) continue;  // (the constant stream: stride and divisor 0)
+#endif
         k->stride[s] = s < in->nstream ? in->stream[s][0] : 0;
         k->divisor[s] = s < in->nstream && k->stride[s] ? in->stream[s][1] : 0;
         if (k->divisor[s] > 1 && !g_vk.divisor) k->divisor[s] = 1;
@@ -6082,10 +6118,15 @@ static void draw_(CmdRec *r, bool indexed) {
     }
 
     // ---- vertex streams: the range this draw can read, copied once per submission
+#ifdef __ANDROID__
+    int zero_slot = pp->k.divisor[ZERO_BINDING] ? (int)pp->k.divisor[ZERO_BINDING] - 1 : ZERO_BINDING;  // (PipeKey)
+#else
+    const int zero_slot = ZERO_BINDING;
+#endif
     for (int s = 0; s < 17; s++) {
         if (!(pp->k.used_streams & (1u << s))) continue;
         VkSpan sp;
-        if (s == ZERO_BINDING) {
+        if (s == zero_slot) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
         } else {
