@@ -335,12 +335,142 @@ static char *xmad_fuse(const char *src) {
     return b.p;
 }
 
+// ---- LARECOMP_VK_MICRO=<mask> (default 3 = a + b; 0 to turn off; Adreno 5xx: vk_cbr_select): small rewrites found in the Adreno 540's machine code
+// (2026-11-29, ir3-disasm of the lit pass), each giving the driver one instruction fewer, same values:
+//  a. hpack(saturate(E), m, o) with m = 1/2 (low lane only) or 3 (high lane only): the clamp on that lane alone,
+//     as a scalar - the driver then folds it into E's last instruction ((sat)add / (sat)mad) instead of max + min;
+//  b. rD = ((rA * K) + 0u) with K a multiple of 16, read by cbr(cbN, (rD) + C): the vec4 index (rA * K/16) & 0x0FFFFFFF
+//     once, plus C >> 4 per read (the driver turned (rD + C) >> 4 into (rD >> 4) + (C >> 4) itself: the same values as
+//     today's code), instead of rA * K then >> 4 (light structure stride 0x90: shl + shl + add + shr -> shl + add + and).
+static size_t paren_end(const char *s) {  // s at '(': length up to and including its ')', 0 if unbalanced
+    int d = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '(') d++;
+        else if (s[i] == ')' && --d == 0) return i + 1;
+        else if (s[i] == ';' || s[i] == '\n') return 0;
+    }
+    return 0;
+}
+static char *micro_pass(const char *src, int on, int *na_, int *nb_) {
+    if (!strstr(src, (on & 1) ? "hpack(saturate(" : "u) + 0u);")) return NULL;
+    Sb b = {0};
+    int na = 0, nb = 0, ns = 0;
+    static const char *const kw[] = {"for (", "while", "do {", "switch", "#"};
+    for (const char *q = src; *q;) {
+        // a
+        if ((on & 1) && !strncmp(q, "hpack(saturate(", 15)) {
+            size_t ie = paren_end(q + 14);  // saturate's '('
+            if (ie) {
+                const char *inner = q + 15, *after = q + 14 + ie;  // inner: E + ")" ; after: ", m, o)"
+                unsigned m = 9;
+                if (sscanf(after, ", %uu,", &m) == 1 && (m == 1 || m == 2 || m == 3)) {
+                    sb_str(&b, "hpack(vec2(clamp((");
+                    sb_put(&b, inner, (size_t)(after - 1 - inner));
+                    sb_str(&b, m == 3 ? ").y, 0.0f, 1.0f))" : ").x, 0.0f, 1.0f))");
+                    q = after; na++;
+                    continue;
+                }
+            }
+        }
+        // b
+        int rD, rA, used = 0;
+        unsigned K;
+        if ((on & 2) && (q == src || q[-1] == '\n') && sscanf(q, "    r%d = ((r%d * 0x%xu) + 0u);%n", &rD, &rA, &K, &used) == 3 &&
+            used && K && !(K & 15) && rD != rA) {
+            const char *eol = q + used;
+            char pd[16], rd[24];
+            snprintf(pd, sizeof pd, "r%d = ", rD);
+            snprintf(rd, sizeof rd, "(r%d) + ", rD);
+            // the reads in rD's block that see this value of rD: a change in an if's branch leaves the else branch alone
+            // and taints what follows the if; after a loop starts, reads are taken only if rD never changes in the block
+            // (a read earlier in a loop's text can run after a change). mf_ keeps rA's value of that moment: rA may change
+            const char *z = eol, *stop, *safe[256];
+            int dep = 0, nr = 0;
+            bool chg = false;
+            for (const char *w = eol; *w; w++) {
+                if (*w == '{') dep++;
+                else if (*w == '}' && --dep < 0) break;
+                if ((w[-1] == ' ' || w[-1] == '\n' || w[-1] == '{' || w[-1] == ';') && !strncmp(w, pd, strlen(pd))) { chg = true; break; }
+            }
+            struct { bool before, then_; } stk[64];
+            int sp = 0;
+            bool dirty = false, pend_else = false, then_dirty = false;
+            for (; *z; z++) {
+                if (*z == '{') {
+                    if (sp == 64) break;
+                    stk[sp].before = dirty; stk[sp].then_ = pend_else ? then_dirty : false;
+                    if (pend_else) stk[sp].before = dirty;  // (dirty already reset to the if's entry state)
+                    sp++; pend_else = false;
+                    continue;
+                }
+                if (*z == '}') {
+                    if (sp == 0) break;
+                    sp--;
+                    bool after = dirty || stk[sp].then_;
+                    const char *nx = z + 1;
+                    while (*nx == ' ' || *nx == '\n') nx++;
+                    if (!strncmp(nx, "else", 4)) { pend_else = true; then_dirty = after; dirty = stk[sp].before; }
+                    else dirty = after;
+                    continue;
+                }
+                bool st = z[-1] == ' ' || z[-1] == '\n' || z[-1] == '{' || z[-1] == ';';
+                if (st && !strncmp(z, pd, strlen(pd))) { dirty = true; continue; }
+                bool k = false;
+                for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++) if (chg && st && !strncmp(z, kw[i], strlen(kw[i]))) k = true;
+                if (k) break;
+                if (!dirty && nr < 256 && !strncmp(z, "cbr(cb", 6)) {
+                    const char *c = strchr(z, ',');
+                    if (c && !strncmp(c + 2, rd, strlen(rd))) safe[nr++] = z;
+                }
+            }
+            stop = z;
+            if (nr) {
+                char t[160];
+                sb_put(&b, q, (size_t)used);
+                snprintf(t, sizeof t, "\n    uint mf%d_ = (r%d * %uu) & 0x0FFFFFFFu;", ns, rA, K >> 4);
+                sb_str(&b, t);
+                int si = 0;
+                for (const char *y = eol; y < stop;) {
+                    char cbn[16]; unsigned C; int u2 = 0;
+                    if (si < nr && y == safe[si] && sscanf(y, "cbr(%15[a-z0-9], (r%*d) + %uu)%n", cbn, &C, &u2) == 2 && u2) {
+                        snprintf(t, sizeof t, "%s[min(mf%d_ + %uu, uint(%s.length() - 1))][%uu]", cbn, ns, C >> 4, cbn, (C >> 2) & 3u);
+                        sb_str(&b, t); y += u2; nb++; si++;
+                        continue;
+                    }
+                    if (si < nr && y == safe[si]) si++;
+                    sb_put(&b, y, 1); y++;
+                }
+                q = stop; ns++;
+                continue;
+            }
+        }
+        sb_put(&b, q, 1); q++;
+    }
+    *na_ += na; *nb_ += nb;
+    if (!na && !nb) { free(b.p); return NULL; }
+    return b.p;
+}
+static char *micro_fuse(const char *src) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_MICRO"); on = e ? atoi(e) : 3; }
+    int na = 0, nb = 0;
+    char *a = (on & 1) ? micro_pass(src, 1, &na, &nb) : NULL;
+    char *c = (on & 2) ? micro_pass(a ? a : src, 2, &na, &nb) : NULL;
+    if (c) { free(a); a = c; }
+    static int nlog;
+    if (a && nlog++ < 4) LOG("[shader] micro: %d lane clamps, %d strided constant reads\n", na, nb);
+    return a;
+}
 static uint32_t *glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords);
 // (Adreno 5xx: vk_cbr_select) the GLSL rewritten for its driver before SPIR-V
 uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
     if (!vk_cbr_select()) return glsl_to_spirv(src, stage, name, nwords);
     char *f = NULL;
     if (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT) f = xmad_fuse(src);
+    if (stage == STAGE_VERTEX || stage == STAGE_FRAGMENT) {
+        char *g = micro_fuse(f ? f : src);
+        if (g) { free(f); f = g; }
+    }
     char *a = adreno5_rewrite(f ? f : src, stage);
     uint32_t *res = glsl_to_spirv(a ? a : f ? f : src, stage, name, nwords);
     free(a);
