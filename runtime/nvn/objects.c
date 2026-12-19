@@ -153,8 +153,11 @@ uint64_t renderer_fence_seq(void);
 void renderer_wait_seq(uint64_t seq);
 #ifdef __ANDROID__
 // The frame's present fence (LARECOMP_SYNC_LAG): the game fences its queue, presents, then waits for that fence before
-// starting its next frame - the last fence before a present. Its render thread requests (lseq), the last few.
-static uint64_t g_last_fence, g_frame_fence[4];
+// starting its next frame - the presenting thread's last fence before a present (t_last_fence: per thread - a loading
+// thread's fence between the game's frame fence and the present would have become the frame fence, and returned
+// before its own GPU work was done). Its render thread requests (lseq), the last few.
+static __thread uint64_t t_last_fence;
+static uint64_t g_frame_fence[4];
 static int g_frame_fence_n;
 static bool frame_fence(uint64_t lseq) {
     for (int i = 0; i < 4; i++) if (lseq && g_frame_fence[i] == lseq) return true;
@@ -163,7 +166,7 @@ static bool frame_fence(uint64_t lseq) {
 NVN(nvnQueueFenceSync) {
     NvnSync *s = sync_of(A(1));
     s->signaled = 1;
-    if (vk_async_on()) s->lseq = g_last_fence = vk_async_fence(A(1));  // (its submission is known once the render thread gets there)
+    if (vk_async_on()) s->lseq = t_last_fence = vk_async_fence(A(1));  // (its submission is known once the render thread gets there)
     else s->seq = renderer_fence_seq();
 }
 #else
@@ -197,9 +200,12 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         extern bool vk_is_adreno5xx(void);
         const char *e = getenv("LARECOMP_SYNC_LAG");
         lag = e ? atoi(e) != 0 : vk_is_adreno5xx();
-        if (lag) LOG("[nvn] SyncWait one frame behind\n");
+        if (lag) LOG("[nvn] SyncWait one frame behind (copy mode only)\n");
     }
-    if (lag && vk_async_on() && !flush && !whole && frame_fence(sync_of(A(0))->lseq)) {
+    // (copy mode only: with the heap placed or imported (Turnip) the GPU reads guest memory itself - the game would
+    // overwrite what the frame before's GPU work still reads)
+    extern bool vk_gcopy_mode(void);
+    if (lag && vk_async_on() && !flush && !whole && vk_gcopy_mode() && frame_fence(sync_of(A(0))->lseq)) {
         static uint64_t prev;  // (the GPU submission of the frame before's present fence)
         NvnSync *s = sync_of(A(0));
         vk_async_wait_id(s->lseq);  // (the render thread done with this frame: its seq is set)
@@ -815,7 +821,7 @@ NVN(nvnQueuePresentTexture) {
     }
 #endif
 #ifdef __ANDROID__
-    if (g_last_fence && !frame_fence(g_last_fence)) g_frame_fence[g_frame_fence_n++ % 4] = g_last_fence;  // (LARECOMP_SYNC_LAG)
+    if (t_last_fence && !frame_fence(t_last_fence)) g_frame_fence[g_frame_fence_n++ % 4] = t_last_fence;  // (LARECOMP_SYNC_LAG: this thread's)
 #endif
     if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
 }
