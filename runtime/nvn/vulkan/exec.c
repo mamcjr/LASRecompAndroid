@@ -1781,7 +1781,11 @@ static void begin_pass(void) {
             if (k < 0) continue;
             uint32_t lv, ly;
             view_sub(st.rt.has_cview[i], &st.rt.cview[i], &lv, &ly);
-            if (!ca[i].imageView || lv != dcl[k].lv || ly != dcl[k].ly) { dclear_run_tex(t); continue; }
+            // (a load op clears the render area only - the smallest attachment's: a target larger than it, its pending
+            // whole-target clear run as it is, 1920x1080 bound with a 1280x720 depth cleared only over 1280x720)
+            TexBackend *cb_ = t->backend;
+            if (!ca[i].imageView || lv != dcl[k].lv || ly != dcl[k].ly || !cb_ || level_extent(cb_->width, lv) != minw ||
+                level_extent(cb_->height, lv) != minh) { dclear_run_tex(t); continue; }
             if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue = dcl[k].v; }
             dcl[k] = dcl[--g_dclear_n];
         }
@@ -1790,7 +1794,9 @@ static void begin_pass(void) {
             uint32_t lv, ly;
             view_sub(st.rt.has_dview, &st.rt.dview, &lv, &ly);
             int k0 = dclear_find(t, 1) >= 0 ? dclear_find(t, 1) : dclear_find(t, 2);
-            if (lv != dcl[k0].lv || ly != dcl[k0].ly || (dclear_find(t, 1) >= 0 && !has_d) || (dclear_find(t, 2) >= 0 && !has_s))
+            TexBackend *db_ = t->backend;
+            if (lv != dcl[k0].lv || ly != dcl[k0].ly || (dclear_find(t, 1) >= 0 && !has_d) || (dclear_find(t, 2) >= 0 && !has_s) ||
+                !db_ || level_extent(db_->width, lv) != minw || level_extent(db_->height, lv) != minh)  // (as the colours)
                 dclear_run_tex(t);
             else {
                 int k = dclear_find(t, 1);
