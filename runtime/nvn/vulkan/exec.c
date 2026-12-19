@@ -1696,8 +1696,11 @@ static void begin_pass(void) {
             // translated - CPU then GPU in series, 20 fps on the intro; in chunks they overlap: 26-30 fps)
             chunk = e ? atol(e) : vk_driver_is_qualcomm() && !old_adreno() ? 0 : 2000;
         }
-        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it)
-        if (chunk > 0 && !owed.on && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
+        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it; nor when a
+        // deferred clear begins the pass again in the middle of a draw - vk_dclear_access, g_dclear_attach: that draw's
+        // pipeline was bound in the command buffer before, a new one had none and the draw came out empty)
+        if (chunk > 0 && !owed.on && !g_dclear_attach && vk_async_on() && last_submit_ns &&
+            SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
             renderer_submit();
     }
 #endif
@@ -5122,6 +5125,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
+#ifdef __ANDROID__
+                // (the memo skips vk_view, so vk_tex: a clear deferred to this texture's next use runs here too - else
+                // a texture already looked up this frame was sampled before its clear, which ran only at the present)
+                if (g_dclear_n && !g_dclear_attach) vk_dclear_access(naliases || nstale ? alias_read(e->tex) : e->tex);
+#endif
             } else {
                 view = vk_view(naliases || nstale ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
