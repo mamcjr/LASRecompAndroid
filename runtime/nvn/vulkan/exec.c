@@ -1975,6 +1975,7 @@ typedef struct {
     bool prep, pcopy, pbda;      // (shader preparation: translated for the global memory mode the game will use)
     uint64_t prep_vh, prep_fh;   // (prepared: its shaders' code hashes)
     _Atomic bool prep_taken;     // (prepared: its compile started - by the preparation's workers or, first, the game's)
+    _Atomic bool prep_queued;    // (a prepared compute program: its build queued on the game's workers - once)
     VkShaderModule vs_alt;  // (LARECOMP_VK_SHADOW_HALF: its vertex shader with the GPU's half conversion, shadow maps)
     int vs_alt_state;       // 0 not built, 1 built, 2 failed (vs_alt_lock)
     int8_t has_h2f;         // (its vertex shader converts halves bitwise: 0 unknown, 1 yes, 2 no)
@@ -5262,6 +5263,26 @@ static void build_compute(void *arg) {
     atomic_store(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
     if (r != VK_SUCCESS) LOG("[compute] pipeline failed: %d\n", r);
 }
+#ifdef __ANDROID__
+// A prepared compute program's build: from the preparation's queue or, first, the game's (compute_program) - as
+// compile_prepared for the draws' programs (5787eec). Without it a compute shader the game needs waited for the whole
+// skipped preparation's queue on its 2 background workers: minutes of skipped dispatches - BowWow (the chain chomp at
+// Mabe Village) never drawn on an Adreno 540, its model posed by that dispatch (2026-12-05)
+static void build_compute_prepared(void *arg) {
+    CsProg *cp = arg;
+    if (!cp->si || !cp->si->msl) return;  // (not translated yet, or failed: nothing to build - its state says so)
+    if (!atomic_exchange(&cp->p.prep_taken, true)) build_compute(cp);
+}
+// The game asks for a prepared compute program still in the preparation's queue: its build queued on the game's
+// workers - once (prep_queued), not one job a dispatch while the workers are busy - and only with its GLSL: the
+// translation may still be setting si (translate_compute, the preparation's thread) or have failed (si without msl,
+// then state 2; vk_glsl_to_spirv(NULL) otherwise - PLAY pressed during renderer_prepare)
+static void compute_prepared_now(CsProg *c) {
+    if (!c || !c->p.prep || atomic_load(&c->p.state) != 0 || atomic_load(&c->p.prep_taken) || !prep_priority()) return;
+    if (!c->si || !c->si->msl) return;
+    if (!atomic_exchange(&c->p.prep_queued, true)) run_job(build_compute_prepared, c);
+}
+#endif
 
 static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[256];  // compute programs by code address
 
@@ -5287,7 +5308,7 @@ static void translate_compute(void *arg) {
     }
     save_glsl(cp->si->msl, cp->addr, "cs");
 #ifdef __ANDROID__
-    if (cp->p.prep) { prep_job(build_compute, cp); return; }
+    if (cp->p.prep) { prep_job(build_compute_prepared, cp); return; }
 #endif
     run_job(build_compute, cp);
 }
@@ -5297,7 +5318,15 @@ static CsProg *compute_program(NvnProgram *np) {
     if (!ss->code_addr) return NULL;
     struct CsEnt *tab = g_cs_tab;
     int n = g_cs_n;
+#ifdef __ANDROID__
+    for (int i = 0; i < n; i++)
+        if (tab[i].addr == ss->code_addr) {
+            compute_prepared_now(tab[i].cp);  // (a prepared one whose translation had not finished when first asked for)
+            return tab[i].cp;
+        }
+#else
     for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr) return tab[i].cp;
+#endif
 #ifdef __ANDROID__
     {   // prepared before the game (the same code, local size and translator switches)
         uint32_t local[3];
@@ -5309,8 +5338,10 @@ static CsProg *compute_program(NvnProgram *np) {
         if (ch) {
             uint64_t ck = cs_content_key(ch, local, xcfg_hash(xcfg(gcopy_mode, gmem_bda != 0)));
             CsProg *pc = prep_cs_n ? PREP_GET(prep_cs, ck) : NULL;
+            if (!atomic_load(&prep_game_on) && prep_priority()) atomic_store(&prep_game_on, true);
             if (pc) {
                 if (n < 256) { tab[n].addr = ss->code_addr; tab[n].cp = pc; g_cs_n = n + 1; }
+                compute_prepared_now(pc);  // (still in the preparation's queue - it was skipped: built now, on the game's workers)
                 return pc;
             }
             if (shader_rec_recording()) {
