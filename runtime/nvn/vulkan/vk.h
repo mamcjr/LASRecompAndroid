@@ -154,6 +154,13 @@ typedef struct TexBackend {
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     VkFormat fmt_twin;  // (Android) a format-listed render target (textures.c, UBWC): the one other view format allowed
     bool fmt_listed;
+#ifdef __ANDROID__
+    // (exec.c, LARECOMP_VK_LSO) the stencil: s_used - a draw tested it or a copy took it since the image was made; until
+    // then its contents are its last clear (s_clear, if s_clear_set), not loaded nor stored by the passes. s_restore: the
+    // next pass loads that clear (a draw needed the stencil in a pass begun without it)
+    bool s_used, s_clear_set, s_restore;
+    uint32_t s_clear;
+#endif
 } TexBackend;
 
 VkFormat vk_view_format(NvnTexture *t, VkFormat vf);  // the format a view asking for vf gets (textures.c)
