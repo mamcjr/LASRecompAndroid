@@ -414,6 +414,9 @@ static char *micro_pass(const char *src, int on, int *na_, int *nb_) {
                     continue;
                 }
                 bool st = z[-1] == ' ' || z[-1] == '\n' || z[-1] == '{' || z[-1] == ';';
+                // (a switch's case / default: the end - in the state-machine form a later case is entered by a jump,
+                // past mf_'s declaration: mf_ would be read without its value)
+                if (st && (!strncmp(z, "case ", 5) || !strncmp(z, "default:", 8))) break;
                 if (st && !strncmp(z, pd, strlen(pd))) { dirty = true; continue; }
                 bool k = false;
                 for (size_t i = 0; i < sizeof kw / sizeof kw[0]; i++) if (chg && st && !strncmp(z, kw[i], strlen(kw[i]))) k = true;
