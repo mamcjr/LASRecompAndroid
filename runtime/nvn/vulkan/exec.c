@@ -3603,6 +3603,32 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     if (ct_on()) LOG("[ct] alias copy %p -> %p aspects %#x (%s)\n", (void *)a->src, (void *)a->dst, aspects, why);
 }
 
+#ifdef __ANDROID__
+// LARECOMP_VK_NO_STENCIL_COPY (Adreno 5xx with LARECOMP_VK_LSO: old_adreno; =1 / 0 elsewhere / there): the stencil-only
+// remainder of a copy alias (1280x720: 0.36 ms on the Field) not copied while the source's stencil is unused - its
+// contents are its last clear (LSO): the destination's stencil is given that clear instead, kept as its value if the
+// destination's stencil is unused too, written into its image otherwise. Else (the source's stencil used, never
+// cleared, or a clear of either one still pending): false - copied.
+static bool s_copy_as_clear(CopyAlias *a) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_NO_STENCIL_COPY"); on = e && *e ? atoi(e) != 0 : old_adreno(); }
+    TexBackend *s = a->src->backend, *d = a->dst->backend;
+    if (!on || !s_lso() || !s || !d || !d->image || !(d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) || s->s_used ||
+        !s->s_clear_set || dclear_find(a->src, 2) >= 0 || dclear_find(a->dst, 2) >= 0)
+        return false;
+    if (!d->s_used) { d->s_clear = s->s_clear, d->s_clear_set = true; return true; }
+    vk_end_pass();
+    st.rt_dirty = true;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    gp_mark(cb, "copy texture (deferred, stencil only, as its clear) %ux%u", a->dst->width, a->dst->height);
+    VkClearDepthStencilValue v = {0, s->s_clear};
+    VkImageSubresourceRange r = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};  // (what alias_copy copies)
+    vkCmdClearDepthStencilImage(cb, d->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+    vk_full_barrier(cb);
+    return true;
+}
+#endif
 // t is about to be written; full: the aspects of it the write overwrites whole (0: unknown / partial)
 static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const char *why) {
     if ((!naliases && !nstale) || !t) return;
@@ -3617,13 +3643,11 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         if (!alias_valid(a)) { alias_drop(i); continue; }
         if (a->dst != t) continue;
         // (LARECOMP_VK_COPY_OPT=2: all aspects even then - for comparing the stencil-only copy's cost)
-        {   // LARECOMP_VK_NO_STENCIL_COPY (Adreno 5xx: old_adreno; =1 / 0 elsewhere / there - changes nothing only if the copied stencil is never read): the
-            // stencil-only remainder not copied (1280x720: 0.36 ms on the Field)
-            static int nsc = -1;
-            if (nsc < 0) { const char *e = getenv("LARECOMP_VK_NO_STENCIL_COPY"); nsc = e ? atoi(e) != 0 : old_adreno(); }
-            VkImageAspectFlags rest = ((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full);
-            if (!(nsc && rest == VK_IMAGE_ASPECT_STENCIL_BIT)) alias_copy(a, rest, why);
-        }
+#ifdef __ANDROID__
+        if ((((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full)) == VK_IMAGE_ASPECT_STENCIL_BIT &&
+            s_copy_as_clear(a)) { alias_drop(i); continue; }
+#endif
+        alias_copy(a, ((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full), why);
         alias_drop(i);
     }
     NvnTexture *heir = NULL;  // t overwritten whole: one destination can take its image instead of a copy (depth only)
