@@ -173,16 +173,20 @@ static const char *last_assign(const char *src, const char *pos, int reg) {
     return NULL;
 }
 static int align_of(const char *src, const char *pos, int reg, int depth);
+// (e is the whole expression: a literal or a register alone up to its end - ")"s, then ";" or "," - anything after it,
+// "0u + -r2", isn't known: 0)
+static bool expr_end(const char *t) {
+    while (*t == ')' || *t == ' ') t++;
+    return *t == ';' || *t == ',';
+}
 static int align_expr(const char *src, const char *at, const char *e, int depth) {  // known trailing zero bits of e
     unsigned v; int r, used = 0;
     while (*e == ' ' || *e == '(') e++;
-    if (sscanf(e, "0x%xu%n", &v, &used) == 1 && used) return tz32(v);
-    if (sscanf(e, "%uu%n", &v, &used) == 1 && used) return tz32(v);
-    if (sscanf(e, "r%d%n", &r, &used) == 1 && used) {
-        const char *t = e + used;
-        while (*t == ')' || *t == ' ') t++;
-        if (*t == ';' || *t == ',') return align_of(src, at, r, depth + 1);
-    }
+    if (sscanf(e, "0x%xu%n", &v, &used) == 1 && used) return expr_end(e + used) ? tz32(v) : 0;
+    used = 0;
+    if (sscanf(e, "%uu%n", &v, &used) == 1 && used) return expr_end(e + used) ? tz32(v) : 0;
+    used = 0;
+    if (sscanf(e, "r%d%n", &r, &used) == 1 && used && expr_end(e + used)) return align_of(src, at, r, depth + 1);
     return 0;
 }
 // assignments of rN in the whole source ("uint rN = 0u;", its declaration, aside)
@@ -229,6 +233,7 @@ static bool dominates(const char *a, const char *pos, int reg) {
                 char c1[16];
                 snprintf(c1, sizeof c1, "p%d", pk);
                 for (int k = 0; k < nci; k++) if (strstr(closed_if[k].cond, c1)) closed_if[k].cond[0] = 0;
+                for (int k = 1; k <= d; k++) if (strstr(fr[k].cond, c1)) fr[k].cond[0] = 0;  // (an open if testing it)
             }
         }
         if (*q == '{') {
@@ -337,6 +342,10 @@ static bool excluded(const char *src, const char *a, const char *pos) {
     snprintf(want1, sizeof want1, "if (!(!p%d)) {", pk);
     snprintf(want2, sizeof want2, "if (p%d) {", pk);
     snprintf(pa, sizeof pa, "p%d = ", pk);
+    // (pK assigned inside the "if (!(pK))" block itself - before or after a: the later if tests the new value, both
+    // blocks can run)
+    for (const char *r = o + 1; r < q; r++)
+        if (!strncmp(r, pa, strlen(pa)) && (r[-1] == ' ' || r[-1] == '\n' || r[-1] == '{' || r[-1] == ';')) return false;
     int lv = 0;
     for (const char *r = q + 1; r < pos; r++) {
         if (!strncmp(r, pa, strlen(pa))) return false;
