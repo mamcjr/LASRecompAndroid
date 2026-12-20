@@ -1434,7 +1434,9 @@ static void s_need(void) {
     begin_pass();
     pass_commit();
 }
-// a copy is about to read or write t's stencil (outside a pass): the image is given its contents, the clear, first
+// a copy is about to read or write t's stencil (outside a pass): the image is given its contents, the clear, first.
+// Known limits: a stencil-only (S8) texture read by a copy to a buffer or by sampling doesn't come through here; s_clear
+// stands for the whole texture (every level and layer cleared to it).
 static void s_touch(NvnTexture *t) {
     TexBackend *b = t ? t->backend : NULL;
     if (!b || !b->image || !(b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) || b->s_used || !s_lso()) return;
@@ -2128,7 +2130,10 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         TexBackend *zb = pass_rt.depth->backend;
         if (simple && !rect.offset.x && !rect.offset.y && rect.extent.width == pass_w && rect.extent.height == pass_h)
             zb->s_clear = sval, zb->s_clear_set = true;
-        else s_need();
+        else {
+            s_need();
+            cb = vk_cmd();  // (s_need begins the pass again: begin_pass may have submitted for chunking - a new buffer)
+        }
     }
 #endif
     if (simple) {
