@@ -1384,9 +1384,78 @@ static struct {
 } pend;
 static int lazy_pass = -1;
 static RtState pass_rt;  // (the targets the open pass was begun with: st.rt may already be the next pass's)
+#ifdef __ANDROID__
+// ---- The stencil a target's draws don't use (tiler: each load reads the whole target into tile memory, each store
+// writes it back). Until a draw of a pass on a depth / stencil target tests its stencil, or a copy takes it, its
+// contents are its last clear: the passes neither load nor store it (the clear value is kept instead). Then, once: the
+// pass is begun again with that clear as its load operation (s_promote) - a copy writes it into the image first
+// (s_touch) -, and from then on the stencil is loaded and stored as before. The shadow maps' and the interface pass's
+// stencils are never used. Adreno 5xx with the lazy pass (old_adreno); LARECOMP_VK_LSO=1 / 0 elsewhere / there.
+static bool pass_s_skip;  // the pass on the GPU was begun without its stencil
+static bool s_lso(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_LSO"); on = e && *e ? atoi(e) != 0 : old_adreno(); }
+    return on && lazy_pass > 0;
+}
+// a pass begins on the GPU with sa as its stencil attachment (z: the depth / stencil texture)
+static void s_begin(VkRenderingAttachmentInfo *sa, NvnTexture *z) {
+    pass_s_skip = false;
+    TexBackend *b = z ? z->backend : NULL;
+    if (!b || !(b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) || !s_lso()) return;
+    if (b->s_used) {
+        if (b->s_restore && sa->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR && b->s_clear_set) {
+            sa->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            sa->clearValue.depthStencil.stencil = b->s_clear;
+        }
+        b->s_restore = false;
+        return;
+    }
+    if (sa->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) b->s_clear = sa->clearValue.depthStencil.stencil, b->s_clear_set = true;
+    sa->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    sa->storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    pass_s_skip = true;
+}
+#endif
+#ifdef __ANDROID__
+static void begin_pass(void);
+static void pass_commit(void);
+static void vk_end_pass_at(int line);
+// a draw or a clear needs the stencil of the pass's target: if the pass was begun without it, begun again with its clear
+static void s_need(void) {
+    NvnTexture *z = pass_rt.depth;
+    TexBackend *b = z ? z->backend : NULL;
+    if (!b || b->s_used || !s_lso() || !in_pass) return;
+    b->s_used = b->s_restore = true;
+    static int nl;
+    if (nl++ < 4) LOG("[lso] %ux%u: its stencil used - loaded and stored from now on\n", b->width, b->height);
+    if (pend.on) return;  // (not begun on the GPU yet: s_begin makes its load the clear)
+    vk_end_pass_at(0);
+    st.rt_dirty = true;
+    begin_pass();
+    pass_commit();
+}
+// a copy is about to read or write t's stencil (outside a pass): the image is given its contents, the clear, first.
+// Known limits: a stencil-only (S8) texture read by a copy to a buffer or by sampling doesn't come through here; s_clear
+// stands for the whole texture (every level and layer cleared to it).
+static void s_touch(NvnTexture *t) {
+    TexBackend *b = t ? t->backend : NULL;
+    if (!b || !b->image || !(b->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) || b->s_used || !s_lso()) return;
+    b->s_used = true;
+    if (!b->s_clear_set) return;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkClearDepthStencilValue v = {0, b->s_clear};
+    VkImageSubresourceRange r = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, b->levels, 0, b->layers};
+    vkCmdClearDepthStencilImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+    vk_full_barrier(cb);
+}
+#endif
 static void pass_commit(void) {
     if (!pend.on) return;
     pend.on = false;
+#ifdef __ANDROID__
+    if (pend.ri.pStencilAttachment) s_begin(&pend.sa, pass_rt.depth);
+#endif
     pend.ri.pColorAttachments = pend.ca;
     if (pend.ri.pDepthAttachment) pend.ri.pDepthAttachment = &pend.da;
     if (pend.ri.pStencilAttachment) pend.ri.pStencilAttachment = &pend.sa;
@@ -1415,6 +1484,9 @@ static void owed_flush(void) {
     owed.ri.pColorAttachments = owed.ca;
     if (owed.ri.pDepthAttachment) owed.ri.pDepthAttachment = &owed.da;
     if (owed.ri.pStencilAttachment) owed.ri.pStencilAttachment = &owed.sa;
+#ifdef __ANDROID__
+    if (owed.ri.pStencilAttachment) s_begin(&owed.sa, owed.rt.depth);  // (its clear kept, not made, if the stencil is unused)
+#endif
     VkCommandBuffer cb = vk_cmd();
     vk_begin_rendering(cb, &owed.ri, owed.color, owed.depth != VK_FORMAT_UNDEFINED ? owed.depth : owed.stencil,
                        (VkSampleCountFlagBits)owed.samples);
@@ -1423,6 +1495,115 @@ static void owed_flush(void) {
     owed_hold--;
 }
 void vk_owed_flush(void) { if (!owed_hold) owed_flush(); }  // (vk_cmd, vk_submit_extra)
+
+// ---- Deferred clears: a pass that only clears whole targets (no draw) is not run; each cleared target remembers its
+// clear and the next pass rendering to it starts with that clear as its load operation (the frame's first passes
+// clear the 1920x1080 and 1280x720 targets, which are next drawn to at the end of the frame: each cleared once, in
+// memory, then loaded back). Any other use of the texture first (sampling, copies, presenting, another view of it)
+// runs the clear there, as it was. Adreno 5xx (old_adreno); LARECOMP_VK_DEFER_CLEARS=1 / 0 elsewhere / there.
+typedef struct { NvnTexture *t; int kind; VkClearValue v; uint32_t lv, ly; } DClear;  // kind 0 colour, 1 depth, 2 stencil
+static uint32_t level_extent(uint32_t v, uint32_t lv);
+static void view_sub(bool has, const NvnTextureView *v, uint32_t *lv, uint32_t *ly) {  // (as vk_view's render view)
+    *lv = has && (v->setmask & 1) ? v->base_level : 0;
+    *ly = has && (v->setmask & 2) ? v->min_layer : 0;
+}
+static DClear dcl[16];
+int g_dclear_n, g_dclear_attach;
+static int dclear_on = -1;
+static void begin_pass(void);
+static void pass_commit(void);
+static void dclear_run(int i, VkCommandBuffer cb) {  // (outside a render pass)
+    DClear *e = &dcl[i];
+    TexBackend *b = e->t->backend;
+    if (b && b->image) {
+        if (e->kind == 0) {
+            VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, e->lv, 1, e->ly, 1};
+            vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &e->v.color, 1, &r);
+        } else {
+            VkImageAspectFlags a = (e->kind == 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT) & b->aspect;
+#ifdef __ANDROID__
+            if (e->kind == 2 && !b->s_used && s_lso()) { b->s_clear = e->v.depthStencil.stencil, b->s_clear_set = true; a = 0; }  // (kept)
+#endif
+            VkImageSubresourceRange r = {a, e->lv, 1, e->ly, 1};
+            if (a) vkCmdClearDepthStencilImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &e->v.depthStencil, 1, &r);
+        }
+    }
+    dcl[i] = dcl[--g_dclear_n];
+}
+static int dclear_find(NvnTexture *t, int kind) {
+    for (int i = 0; i < g_dclear_n; i++) if (dcl[i].t == t && dcl[i].kind == kind) return i;
+    return -1;
+}
+void vk_dclear_forget(NvnTexture *t) {
+    for (int i = 0; i < g_dclear_n;) if (dcl[i].t == t) dcl[i] = dcl[--g_dclear_n]; else i++;
+}
+static void dclear_run_tex(NvnTexture *t) {  // its pending clears, now (outside a pass)
+    bool any = false;
+    for (int i = 0; i < g_dclear_n;) if (dcl[i].t == t) { if (!any) g_dclear_attach++; any = true; dclear_run(i, vk_cmd()); } else i++;
+    if (any) { vk_full_barrier(vk_cmd()); g_dclear_attach--; }
+}
+void vk_dclear_access(NvnTexture *t) {  // (vk_tex: any use of t but as an attachment of the pass being begun)
+    if (dclear_find(t, 0) < 0 && dclear_find(t, 1) < 0 && dclear_find(t, 2) < 0) return;
+    if (in_pass && !pend.on) {  // (inside a pass on the GPU: closed, the clear run, the pass begun again - it loads)
+        g_dclear_attach++;
+        vk_end_pass();
+        dclear_run_tex(t);
+        st.rt_dirty = true;
+        begin_pass();
+        pass_commit();
+        g_dclear_attach--;
+    } else dclear_run_tex(t);
+}
+void vk_dclear_flush_all(void) {  // (presenting: none outlives the frame)
+    if (!g_dclear_n) return;
+    g_dclear_attach++;
+    while (g_dclear_n) dclear_run(g_dclear_n - 1, vk_cmd());
+    vk_full_barrier(vk_cmd());
+    g_dclear_attach--;
+}
+// The clear-only pass about to end: deferred if every cleared attachment is a whole single-level, single-layer image
+// with no view of its own. true: done (no pass).
+static bool dclear_defer(void) {
+    if (dclear_on < 0) { const char *e = getenv("LARECOMP_VK_DEFER_CLEARS"); dclear_on = e ? atoi(e) != 0 : old_adreno(); }
+    if (!dclear_on) return false;
+    NvnTexture *tx[10]; int kind[10]; VkClearValue val[10]; uint32_t lvs[10], lys[10]; int n = 0;
+    for (uint32_t i = 0; i < pend.ri.colorAttachmentCount && i < 8; i++) {
+        if (pend.ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR || !pend.ca[i].imageView) continue;
+        NvnTexture *t = pass_rt.color[i];
+        TexBackend *b = t ? t->backend : NULL;
+        uint32_t lv, ly;
+        view_sub(pass_rt.has_cview[i], &pass_rt.cview[i], &lv, &ly);
+        if (!b || lv >= b->levels || ly >= b->layers || level_extent(b->width, lv) != pend.ri.renderArea.extent.width ||
+            level_extent(b->height, lv) != pend.ri.renderArea.extent.height) return false;
+        tx[n] = t; kind[n] = 0; val[n] = pend.ca[i].clearValue; lvs[n] = lv; lys[n] = ly; n++;
+    }
+    NvnTexture *dt = pass_rt.depth;
+    TexBackend *db = dt ? dt->backend : NULL;
+    bool dcl_ = pend.ri.pDepthAttachment && pend.da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    bool scl_ = pend.ri.pStencilAttachment && pend.sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (dcl_ || scl_) {
+        uint32_t lv, ly;
+        view_sub(pass_rt.has_dview, &pass_rt.dview, &lv, &ly);
+        if (!db || lv >= db->levels || ly >= db->layers || level_extent(db->width, lv) != pend.ri.renderArea.extent.width ||
+            level_extent(db->height, lv) != pend.ri.renderArea.extent.height) return false;
+        if (dcl_) { tx[n] = dt; kind[n] = 1; val[n] = pend.da.clearValue; lvs[n] = lv; lys[n] = ly; n++; }
+        if (scl_) { tx[n] = dt; kind[n] = 2; val[n] = pend.sa.clearValue; lvs[n] = lv; lys[n] = ly; n++; }
+    }
+    if (!n || g_dclear_n + n > 16) return false;
+    bool ran = false;
+    for (int k = 0; k < n; k++) {
+        // one entry per texture and kind: the same level and layer pending - cleared again, the later value replaces
+        // it; another level or layer of it pending - that clear runs now (it was dropped: the level kept its old contents)
+        for (int i = 0; i < g_dclear_n;) {
+            if (dcl[i].t != tx[k] || dcl[i].kind != kind[k]) { i++; continue; }
+            if (dcl[i].lv == lvs[k] && dcl[i].ly == lys[k]) dcl[i] = dcl[--g_dclear_n];
+            else { dclear_run(i, vk_cmd()); ran = true; }  // (no pass on the GPU: this one's clears were only pending)
+        }
+        dcl[g_dclear_n++] = (DClear){tx[k], kind[k], val[k], lvs[k], lys[k]};
+    }
+    if (ran) vk_full_barrier(vk_cmd());
+    return true;
+}
 #endif
 static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
@@ -1531,6 +1712,7 @@ static void vk_end_pass_at(int line) {
     }
     static int merge_clears = -1;
     if (merge_clears < 0) { const char *e = getenv("LARECOMP_VK_MERGE_CLEARS"); merge_clears = e ? atoi(e) != 0 : old_adreno(); }
+    if (pend.on && dclear_defer()) { pend.on = false; in_pass = false; return; }
     if (pend.on && merge_clears) {  // (cleared, nothing drawn: owed to the next pass, if it has the same targets)
         owed_hold++;
         owed_flush();
@@ -1589,8 +1771,11 @@ static void begin_pass(void) {
             // translated - CPU then GPU in series, 20 fps on the intro; in chunks they overlap: 26-30 fps)
             chunk = e ? atol(e) : vk_driver_is_qualcomm() && !old_adreno() ? 0 : 2000;
         }
-        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it)
-        if (chunk > 0 && !owed.on && vk_async_on() && last_submit_ns && SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
+        // (not while a clear owed to this pass is held: it would cross the submission, recorded after it; nor when a
+        // deferred clear begins the pass again in the middle of a draw - vk_dclear_access, g_dclear_attach: that draw's
+        // pipeline was bound in the command buffer before, a new one had none and the draw came out empty)
+        if (chunk > 0 && !owed.on && !g_dclear_attach && vk_async_on() && last_submit_ns &&
+            SDL_GetTicksNS() - last_submit_ns > (uint64_t)chunk * 1000)
             renderer_submit();
     }
 #endif
@@ -1610,6 +1795,9 @@ static void begin_pass(void) {
     }
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     uint32_t w = 0, minw = UINT32_MAX, minh = UINT32_MAX;  // w: first attachment seen
+#ifdef __ANDROID__
+    g_dclear_attach++;  // (the attachments' views: no deferred clear run for them here - applied below)
+#endif
     pass_ncolor = (uint32_t)st.rt.ncolor;
     pass_samples = 1;
     for (int i = 0; i < st.rt.ncolor; i++) {
@@ -1659,6 +1847,47 @@ static void begin_pass(void) {
             if (!pass_ncolor) pass_samples = b->samples;
         }
     }
+#ifdef __ANDROID__
+    g_dclear_attach--;
+    if (g_dclear_n) {  // deferred clears of these attachments: their load operation (another view of one: run first)
+        for (int i = 0; i < st.rt.ncolor && i < 8; i++) {
+            NvnTexture *t = st.rt.color[i];
+            int k = t ? dclear_find(t, 0) : -1;
+            if (k < 0) continue;
+            uint32_t lv, ly;
+            view_sub(st.rt.has_cview[i], &st.rt.cview[i], &lv, &ly);
+            // (a load op clears the render area only - the smallest attachment's: a target larger than it, its pending
+            // whole-target clear run as it is, 1920x1080 bound with a 1280x720 depth cleared only over 1280x720)
+            TexBackend *cb_ = t->backend;
+            if (!ca[i].imageView || lv != dcl[k].lv || ly != dcl[k].ly || !cb_ || level_extent(cb_->width, lv) != minw ||
+                level_extent(cb_->height, lv) != minh) { dclear_run_tex(t); continue; }
+            if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ca[i].clearValue = dcl[k].v; }
+            dcl[k] = dcl[--g_dclear_n];
+        }
+        NvnTexture *t = st.rt.depth;
+        if (t && (dclear_find(t, 1) >= 0 || dclear_find(t, 2) >= 0)) {
+            uint32_t lv, ly;
+            view_sub(st.rt.has_dview, &st.rt.dview, &lv, &ly);
+            int k0 = dclear_find(t, 1) >= 0 ? dclear_find(t, 1) : dclear_find(t, 2);
+            TexBackend *db_ = t->backend;
+            if (lv != dcl[k0].lv || ly != dcl[k0].ly || (dclear_find(t, 1) >= 0 && !has_d) || (dclear_find(t, 2) >= 0 && !has_s) ||
+                !db_ || level_extent(db_->width, lv) != minw || level_extent(db_->height, lv) != minh)  // (as the colours)
+                dclear_run_tex(t);
+            else {
+                int k = dclear_find(t, 1);
+                if (k >= 0) {
+                    if (da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil.depth = dcl[k].v.depthStencil.depth; }
+                    dcl[k] = dcl[--g_dclear_n];
+                }
+                k = dclear_find(t, 2);
+                if (k >= 0) {
+                    if (sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil.stencil = dcl[k].v.depthStencil.stencil; }
+                    dcl[k] = dcl[--g_dclear_n];
+                }
+            }
+        }
+    }
+#endif
     if (!w) { pass_sx = pass_sy = 1; minw = minh = 16; }
     pass_w = minw; pass_h = minh;
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
@@ -1896,6 +2125,16 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         return;
     }
     pass_commit();
+    if (stencil && pass_stencil != VK_FORMAT_UNDEFINED && pass_rt.depth && pass_rt.depth->backend &&
+        !((TexBackend *)pass_rt.depth->backend)->s_used && s_lso()) {  // (a stencil not loaded: a whole clear is its new value)
+        TexBackend *zb = pass_rt.depth->backend;
+        if (simple && !rect.offset.x && !rect.offset.y && rect.extent.width == pass_w && rect.extent.height == pass_h)
+            zb->s_clear = sval, zb->s_clear_set = true;
+        else {
+            s_need();
+            cb = vk_cmd();  // (s_need begins the pass again: begin_pass may have submitted for chunking - a new buffer)
+        }
+    }
 #endif
     if (simple) {
         VkClearAttachment a[2];
@@ -3338,9 +3577,18 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     if (!aspects) return;
     vk_end_pass();
     st.rt_dirty = true;
+#ifdef __ANDROID__
+    // (a clear deferred to either texture's next use runs first: the copy reads the source's image and writes the
+    // destination's directly, not through vk_tex - copied before it, the source's clear was missed)
+    dclear_run_tex(a->src);
+    dclear_run_tex(a->dst);
+#endif
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     gp_mark(cb, "copy texture (deferred, %s%s) %ux%u", why, aspects == d->aspect ? "" : ", stencil only", a->dst->width, a->dst->height);
+#ifdef __ANDROID__
+    if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) { s_touch(a->src); s_touch(a->dst); cb = vk_cmd(); }  // (as copy_texture)
+#endif
     VkImageCopy c = {.srcSubresource = {aspects, 0, 0, 1}, .dstSubresource = {aspects, 0, 0, 1}, .extent = {d->width, d->height, 1}};
     int w = (int)d->width, h = (int)d->height;
     // (plain transfer commands only: this runs from texture teardown and from draw setup, where a draw_copy's render
@@ -3355,6 +3603,32 @@ static void alias_copy(CopyAlias *a, VkImageAspectFlags aspects, const char *why
     if (ct_on()) LOG("[ct] alias copy %p -> %p aspects %#x (%s)\n", (void *)a->src, (void *)a->dst, aspects, why);
 }
 
+#ifdef __ANDROID__
+// LARECOMP_VK_NO_STENCIL_COPY (Adreno 5xx with LARECOMP_VK_LSO: old_adreno; =1 / 0 elsewhere / there): the stencil-only
+// remainder of a copy alias (1280x720: 0.36 ms on the Field) not copied while the source's stencil is unused - its
+// contents are its last clear (LSO): the destination's stencil is given that clear instead, kept as its value if the
+// destination's stencil is unused too, written into its image otherwise. Else (the source's stencil used, never
+// cleared, or a clear of either one still pending): false - copied.
+static bool s_copy_as_clear(CopyAlias *a) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_VK_NO_STENCIL_COPY"); on = e && *e ? atoi(e) != 0 : old_adreno(); }
+    TexBackend *s = a->src->backend, *d = a->dst->backend;
+    if (!on || !s_lso() || !s || !d || !d->image || !(d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) || s->s_used ||
+        !s->s_clear_set || dclear_find(a->src, 2) >= 0 || dclear_find(a->dst, 2) >= 0)
+        return false;
+    if (!d->s_used) { d->s_clear = s->s_clear, d->s_clear_set = true; return true; }
+    vk_end_pass();
+    st.rt_dirty = true;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    gp_mark(cb, "copy texture (deferred, stencil only, as its clear) %ux%u", a->dst->width, a->dst->height);
+    VkClearDepthStencilValue v = {0, s->s_clear};
+    VkImageSubresourceRange r = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};  // (what alias_copy copies)
+    vkCmdClearDepthStencilImage(cb, d->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+    vk_full_barrier(cb);
+    return true;
+}
+#endif
 // t is about to be written; full: the aspects of it the write overwrites whole (0: unknown / partial)
 static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const char *why) {
     if ((!naliases && !nstale) || !t) return;
@@ -3369,6 +3643,10 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         if (!alias_valid(a)) { alias_drop(i); continue; }
         if (a->dst != t) continue;
         // (LARECOMP_VK_COPY_OPT=2: all aspects even then - for comparing the stencil-only copy's cost)
+#ifdef __ANDROID__
+        if ((((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full)) == VK_IMAGE_ASPECT_STENCIL_BIT &&
+            s_copy_as_clear(a)) { alias_drop(i); continue; }
+#endif
         alias_copy(a, ((TexBackend *)t->backend)->aspect & (copy_opt() == 2 ? ~0u : ~full), why);
         alias_drop(i);
     }
@@ -3401,6 +3679,12 @@ static void alias_before_write(NvnTexture *t, VkImageAspectFlags full, const cha
         TexBackend *s = a->src->backend, *d = a->dst->backend;
         vk_end_pass();
         st.rt_dirty = true;
+#ifdef __ANDROID__
+        dclear_run_tex(a->src);  // (as alias_copy: a deferred clear runs on the image it was for, before they swap)
+        dclear_run_tex(a->dst);
+        s_touch(a->src);  // (the images change hands: each one's stencil written into it first)
+        s_touch(a->dst);
+#endif
         VkImage im = s->image; s->image = d->image; d->image = im;
         VmaAllocation m = s->mem; s->mem = d->mem; d->mem = m;
         vk_views_forget(s);
@@ -4967,6 +5251,11 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             if (!nomemo && memo[ms].tex == e->tex && memo[ms].vh == vh && memo[ms].frame == frame && memo[ms].gen == vk_view_gen &&
                 memo[ms].type == st_->type && memo[ms].has_view == e->has_view) {
                 view = memo[ms].view;
+#ifdef __ANDROID__
+                // (the memo skips vk_view, so vk_tex: a clear deferred to this texture's next use runs here too - else
+                // a texture already looked up this frame was sampled before its clear, which ran only at the present)
+                if (g_dclear_n && !g_dclear_attach) vk_dclear_access(naliases || nstale ? alias_read(e->tex) : e->tex);
+#endif
             } else {
                 view = vk_view(naliases || nstale ? alias_read(e->tex) : e->tex, &e->view, e->has_view, false, st_->type);
                 memo[ms].tex = e->tex; memo[ms].vh = vh; memo[ms].frame = frame; memo[ms].gen = vk_view_gen;
@@ -5758,6 +6047,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     begin_pass();
 #ifdef __ANDROID__
+    if (st.ds[3] && pass_stencil != VK_FORMAT_UNDEFINED) s_need(); // (a stencil test: the pass needs its stencil's contents)
     pass_commit();
 #endif
     VkCommandBuffer cb = vk_cmd();
@@ -6431,6 +6721,10 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
     dl_note("copy texture %ux%u f%#x -> %ux%u f%#x (%p -> %p)", st_->width, st_->height, st_->format, dt->width, dt->height,
             dt->format, (void *)st_, (void *)dt);
     TexBackend *s = vk_tex(st_, false), *d = vk_tex(dt, true);
+#ifdef __ANDROID__
+    s_touch(st_);  // (an unused stencil: its clear into the image before a copy reads or writes it)
+    s_touch(dt);
+#endif
     renderer_mark_gpu_owned(dt);
     if (renderer_texture_presented(dt) && st_->width == dt->width && st_->height == dt->height) renderer_texture_mark_presented(st_);
     renderer_texture_first_write(dt);
