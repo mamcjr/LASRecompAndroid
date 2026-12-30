@@ -110,6 +110,9 @@ static void cq_resolve_done(uint64_t done);
 #ifdef __ANDROID__
 static bool gcopy_mode;   // (no heap import: global memory copied by the CPU, gcopy_prepare)
 #ifdef __ANDROID__
+bool vk_gcopy_mode(void) { return gcopy_mode; }  // (objects.c: LARECOMP_SYNC_LAG only in copy mode)
+#endif
+#ifdef __ANDROID__
 static uint64_t gmem_bda;  // the placed heap's device address when shaders reach it by pointer (vk_heap_place), else 0
 #endif
 static VkSpan gc_span;    // this draw's / dispatch's copy, gc_size bytes (0: none)
