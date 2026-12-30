@@ -4,6 +4,17 @@
 
 [![Discord](https://img.shields.io/badge/Discord-Mamcjr%20Ports-5865F2?logo=discord&logoColor=white)](https://discord.gg/XvfThEkx8S) [![PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/3265-the-legend-of-zelda-links-awakening/)
 
+> [!WARNING]
+> **This project is moving to [ReAwakening](https://github.com/peiikai/LASRecomp).** After talking with peiikai, the
+> author of the original project, LASRecompAndroid is being discontinued and its work is being merged into peiikai's
+> own ReAwakening (formerly LAS Recomp), which already runs on Android. **0.5.15 is the last release here: the next
+> ones come out in [peiikai's repository](https://github.com/peiikai/LASRecomp/releases).** The move is tracked in
+> [peiikai/LASRecomp#1067](https://github.com/peiikai/LASRecomp/issues/1067).
+>
+> **Before you switch, [export your saves](#importing-and-exporting-saves)** and keep the ZIP outside the app (in Downloads,
+> for example). The two apps can't be installed over each other, and uninstalling this one deletes your saves and the
+> game files. ReAwakening can import that ZIP in its nightly builds, and in its releases from 0.7 on (0.6.4 can't yet).
+
 An Android port of **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by peiikai: a static recompilation of
 *The Legend of Zelda: Link's Awakening* (Nintendo Switch, 2019). As in the original project, this is **not
 emulation**: the Switch code becomes native ARM64 code, and the game's graphics (NVN) are translated to Vulkan.
